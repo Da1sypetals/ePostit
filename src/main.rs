@@ -124,6 +124,31 @@ pub fn toggle_window(cx: &mut App) {
     }
 }
 
+/// 置顶:钉住时把窗口层级提到浮动层,解除时恢复普通层级。
+/// 浮动层高于其他应用的全部普通窗口,窗口不会被旁边点击的窗口盖住
+#[cfg(target_os = "macos")]
+pub fn set_window_floating(window: &mut Window, floating: bool) {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSNormalWindowLevel, NSView};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    let nsview: &NSView = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
+    if let Some(nswindow) = nsview.window() {
+        nswindow.setLevel(if floating {
+            NSFloatingWindowLevel
+        } else {
+            NSNormalWindowLevel
+        });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_window_floating(_: &mut Window, _: bool) {}
+
 /// NSWindow 同步状态:是否在屏、是否 key window
 #[cfg(target_os = "macos")]
 fn window_visibility_state(window: &Window) -> (bool, bool) {
@@ -165,10 +190,8 @@ fn main() {
             hide_traffic_lights(window);
             persist_window_frame(window);
             let view = cx.new(|cx| RootView::new(store, window, cx));
-            window.on_window_should_close(cx, |_, cx| {
-                hide_window(cx);
-                false
-            });
+            // 窗口关闭请求一律拒绝:关闭入口已移除,隐藏只走 Escape、失焦与全局热键
+            window.on_window_should_close(cx, |_, _| false);
             view
         })
         .expect("open window");

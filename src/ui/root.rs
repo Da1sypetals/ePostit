@@ -29,6 +29,7 @@ const DELETE_SVG: &[u8] = include_bytes!("../../assets/icons/delete.svg");
 const CROSS_SVG: &[u8] = include_bytes!("../../assets/icons/cross.svg");
 const LOCK_SVG: &[u8] = include_bytes!("../../assets/icons/lock.svg");
 const SETTINGS_SVG: &[u8] = include_bytes!("../../assets/icons/settings.svg");
+const PIN_SVG: &[u8] = include_bytes!("../../assets/icons/pin.svg");
 const RAIL_WIDTH: f32 = 48.;
 const TOOLTIP_DELAY: Duration = Duration::from_secs(1);
 
@@ -41,6 +42,7 @@ pub struct RootView {
     sort: Entity<SelectState<Vec<SharedString>>>,
     sort_mode: SortMode,
     collapsed: bool,
+    pinned: bool,
     renaming: Option<String>,
     rename_input: Option<Entity<InputState>>,
     show_archived: bool,
@@ -117,6 +119,7 @@ impl RootView {
             sort,
             sort_mode: cx.global::<Config>().sort,
             collapsed: cx.global::<Config>().sidebar_collapsed,
+            pinned: false,
             renaming: None,
             rename_input: None,
             show_archived: false,
@@ -163,7 +166,7 @@ impl RootView {
             hotkey::unregister();
         } else {
             hotkey::register();
-            if cx.global::<Config>().hide_on_blur {
+            if blur_hides(cx.global::<Config>().hide_on_blur, self.pinned) {
                 self.flush_save(cx);
                 let shown = crate::show_count();
                 cx.spawn_in(window, async move |this, cx| {
@@ -328,6 +331,13 @@ impl RootView {
         self.hide_requests += 1;
         crate::request_hide(cx);
         self.hiding = false;
+    }
+
+    /// 钉住后窗口置于浮动层,失焦与 Escape 不再隐藏窗口,再次切换才恢复
+    fn toggle_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pinned = !self.pinned;
+        crate::set_window_floating(window, self.pinned);
+        cx.notify();
     }
 
     /// 设置面板替换编辑器区域;已打开时保持现状。
@@ -529,6 +539,20 @@ impl RootView {
         on: fn(&mut Self, &mut Window, &mut Context<Self>),
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let color = cx.theme().foreground;
+        self.icon_button_colored(id, svg, tooltip, color, on, cx)
+    }
+
+    /// 图标颜色由调用方指定
+    fn icon_button_colored(
+        &self,
+        id: &'static str,
+        svg: &'static [u8],
+        tooltip: &'static str,
+        color: Hsla,
+        on: fn(&mut Self, &mut Window, &mut Context<Self>),
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let t = cx.theme();
         div()
             .id(id)
@@ -536,7 +560,7 @@ impl RootView {
             .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(t.sidebar_accent))
-            .child(Icon::default().data(svg).size_4().text_color(t.foreground))
+            .child(Icon::default().data(svg).size_4().text_color(color))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| on(this, window, cx)),
@@ -545,6 +569,24 @@ impl RootView {
                 gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
             })
             .tooltip_show_delay(TOOLTIP_DELAY)
+    }
+
+    /// Pin 按钮:钉住时图标取强调色,提示文字切换为 Unpin
+    fn pin_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let t = cx.theme();
+        let (tooltip, color) = if self.pinned {
+            ("Unpin", t.accent_foreground)
+        } else {
+            ("Pin", t.foreground)
+        };
+        self.icon_button_colored(
+            "pin",
+            PIN_SVG,
+            tooltip,
+            color,
+            |this, window, cx| this.toggle_pin(window, cx),
+            cx,
+        )
     }
 
     /// 条目内悬停显示的操作按钮,点击不向下冒泡到条目
@@ -736,6 +778,11 @@ impl RootView {
     }
 }
 
+/// 失焦隐藏只在未钉住时生效
+fn blur_hides(hide_on_blur: bool, pinned: bool) -> bool {
+    hide_on_blur && !pinned
+}
+
 fn sort_index(mode: SortMode) -> usize {
     match mode {
         SortMode::LastEdited => 0,
@@ -873,6 +920,7 @@ impl Render for RootView {
                         |this, window, cx| this.open_settings(window, cx),
                         cx,
                     ))
+                    .child(self.pin_button(cx))
             })
             .when(!collapsed, |this| {
                 this.child(
@@ -906,7 +954,8 @@ impl Render for RootView {
                                             "Settings",
                                             |this, window, cx| this.open_settings(window, cx),
                                             cx,
-                                        )),
+                                        ))
+                                        .child(self.pin_button(cx)),
                                 )
                                 .child(self.icon_button(
                                     "toggle-sidebar",
@@ -1034,13 +1083,16 @@ impl Render for RootView {
             .text_color(t.foreground)
             .font(crate::theme::app_font())
             .on_action(cx.listener(|this, _: &HideApp, window, cx| {
-                // 有可退出的状态时先退出状态,下一次 Escape 才隐藏窗口
+                // 有可退出的状态时先退出状态,下一次 Escape 才隐藏窗口;
+                // 钉住期间 Escape 不隐藏窗口
                 if this.renaming.is_some() {
                     this.cancel_rename(window, cx);
-                } else {
+                } else if !this.pinned {
                     this.hide(cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &TogglePin, window, cx| this.toggle_pin(window, cx)))
+            .on_action(cx.listener(|_, _: &BlockWindowClose, _, cx| cx.stop_propagation()))
             .on_action(cx.listener(|this, _: &NewNote, window, cx| this.create_note(window, cx)))
             .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
                 this.flush_save(cx);
@@ -1239,7 +1291,7 @@ fn paste_line_above<M: InputModeKind>(
 
 #[cfg(test)]
 mod tests {
-    use super::RootView;
+    use super::{RootView, blur_hides};
     use crate::config::Config;
     use crate::keymap::{
         DeleteLine, DeleteNote, DuplicateLine, MoveLineDown, MoveLineUp, NewNote, RenameNote,
@@ -1402,6 +1454,60 @@ mod tests {
         cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 0));
         cx.simulate_keystrokes("escape");
         cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 1));
+    }
+
+    #[test]
+    fn cmd_p_toggles_pin() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("pin_toggle");
+        let (view, cx) = harness(cx, &dir);
+        cx.simulate_keystrokes("cmd-p");
+        cx.update(|_, cx| assert!(view.read(cx).pinned));
+        cx.simulate_keystrokes("cmd-p");
+        cx.update(|_, cx| assert!(!view.read(cx).pinned));
+    }
+
+    #[test]
+    fn pinned_escape_keeps_window_until_unpinned() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("pin_escape");
+        let (view, cx) = harness(cx, &dir);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.toggle_pin(window, cx)));
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 0));
+        // 改名中的 Escape 仍然只退出改名
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.list_focus.focus(window, cx);
+                this.begin_rename(window, cx);
+            });
+        });
+        cx.update(|_, cx| assert!(view.read(cx).renaming.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(this.renaming.is_none());
+            assert_eq!(this.hide_requests, 0);
+        });
+        cx.update(|window, cx| view.update(cx, |this, cx| this.toggle_pin(window, cx)));
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 1));
+    }
+
+    #[test]
+    fn blur_hides_only_when_unpinned() {
+        assert!(blur_hides(true, false));
+        assert!(!blur_hides(true, true));
+        assert!(!blur_hides(false, false));
+    }
+
+    #[test]
+    fn cmd_w_does_not_hide() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("cmd_w");
+        let (view, cx) = harness(cx, &dir);
+        cx.simulate_keystrokes("cmd-w");
+        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 0));
     }
 
     #[test]

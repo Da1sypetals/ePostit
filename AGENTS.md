@@ -91,3 +91,9 @@ I am completely NOT interested in "what does not work". Do not reply me with suc
 如果需要添加一个SVG图标的话，这个图标应该使用和现在项目里面相契合的主题色，而不是直接使用原本SVG里面的颜色
 
 所有bug**先复现找到确定性问题再修复**，不要瞎鸡巴修一个地方然后就claim“我修复了我真牛b”。修复了之后必须添加可以实际测出bug是否存在的测试。
+
+做完新功能之后需要用bash install.sh进行安装。这个命令不允许携带任何的前置的CD或者环境变量，也不允许携带后续的任何管道等其他的后缀命令，只允许"bash install.sh" EXACTLY这个命令。
+
+如果你需要图标，可以去 https://allsvgicons.com/search/ , https://github.com/tabler/tabler-icons 或者 https://github.com/simplelineicons/simplelineicons.github.io 找
+
+禁止动不动就在各种目录扫盘 “找一下我想要实现的功能是否已经存在，如果存在可以参考” ，如果存在了我不会直接复制过来吗还需要你来写啥？傻逼玩意。做任务就认真做不要老是想着偷懒。

@@ -7,6 +7,8 @@ gpui_kit::actions!(
         NewNote,
         QuitApp,
         ToggleSidebar,
+        TogglePin,
+        BlockWindowClose,
         RenameNote,
         DeleteNote,
         SmartCut,
@@ -49,4 +51,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-backspace", DeleteNote, Some(LIST_CONTEXT)),
     ]);
     cx.bind_keys([KeyBinding::new("cmd-b", ToggleSidebar, Some(APP_CONTEXT))]);
+    cx.bind_keys([KeyBinding::new("cmd-p", TogglePin, Some(APP_CONTEXT))]);
+    // 关闭窗口的快捷键在本应用内没有对应动作,绑定后按键被消费掉,
+    // 不再落到系统的关闭菜单项
+    cx.bind_keys([KeyBinding::new("cmd-w", BlockWindowClose, None)]);
 }
