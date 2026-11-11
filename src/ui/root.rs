@@ -17,8 +17,9 @@ use gpui_kit::component::{ActiveTheme, Icon, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::HashSet;
+use std::f32::consts::PI;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const EDIT_SVG: &[u8] = include_bytes!("../../assets/icons/edit.svg");
 const BREADCRUMBS_SVG: &[u8] = include_bytes!("../../assets/icons/breadcrumbs.svg");
@@ -32,6 +33,7 @@ const SETTINGS_SVG: &[u8] = include_bytes!("../../assets/icons/settings.svg");
 const PIN_SVG: &[u8] = include_bytes!("../../assets/icons/pin.svg");
 const RAIL_WIDTH: f32 = 48.;
 const TOOLTIP_DELAY: Duration = Duration::from_secs(1);
+const PIN_MOTION: Duration = Duration::from_millis(460);
 
 pub struct RootView {
     list_focus: FocusHandle,
@@ -43,6 +45,8 @@ pub struct RootView {
     sort_mode: SortMode,
     collapsed: bool,
     pinned: bool,
+    // 最近一次钉住或解除的时刻,Pin 按钮动效的进度由它计算
+    pin_motion_start: Option<Instant>,
     renaming: Option<String>,
     rename_input: Option<Entity<InputState>>,
     show_archived: bool,
@@ -120,6 +124,7 @@ impl RootView {
             sort_mode: cx.global::<Config>().sort,
             collapsed: cx.global::<Config>().sidebar_collapsed,
             pinned: false,
+            pin_motion_start: None,
             renaming: None,
             rename_input: None,
             show_archived: false,
@@ -333,11 +338,25 @@ impl RootView {
         self.hiding = false;
     }
 
-    /// 钉住后窗口置于浮动层,失焦与 Escape 不再隐藏窗口,再次切换才恢复
+    /// 钉住后窗口置于浮动层,失焦不再隐藏窗口;
+    /// 每次切换都从头播放 Pin 按钮的动效
     fn toggle_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pinned = !self.pinned;
+        self.pin_motion_start = Some(cx.background_executor().now());
         crate::set_window_floating(window, self.pinned);
         cx.notify();
+    }
+
+    /// Pin 按钮动效的进度,取值 0..=1,1 表示静止
+    fn pin_progress(&self, cx: &App) -> f32 {
+        if cx.reduce_motion() {
+            return 1.;
+        }
+        let Some(start) = self.pin_motion_start else {
+            return 1.;
+        };
+        let elapsed = cx.background_executor().now() - start;
+        (elapsed.as_secs_f32() / PIN_MOTION.as_secs_f32()).min(1.)
     }
 
     /// 设置面板替换编辑器区域;已打开时保持现状。
@@ -539,17 +558,19 @@ impl RootView {
         on: fn(&mut Self, &mut Window, &mut Context<Self>),
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let color = cx.theme().foreground;
-        self.icon_button_colored(id, svg, tooltip, color, on, cx)
+        let icon = Icon::default()
+            .data(svg)
+            .size_4()
+            .text_color(cx.theme().foreground);
+        self.icon_button_with(id, icon, tooltip, on, cx)
     }
 
-    /// 图标颜色由调用方指定
-    fn icon_button_colored(
+    /// 图标由调用方构造
+    fn icon_button_with(
         &self,
         id: &'static str,
-        svg: &'static [u8],
+        icon: Icon,
         tooltip: &'static str,
-        color: Hsla,
         on: fn(&mut Self, &mut Window, &mut Context<Self>),
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -560,7 +581,7 @@ impl RootView {
             .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(t.sidebar_accent))
-            .child(Icon::default().data(svg).size_4().text_color(color))
+            .child(icon)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| on(this, window, cx)),
@@ -571,19 +592,32 @@ impl RootView {
             .tooltip_show_delay(TOOLTIP_DELAY)
     }
 
-    /// Pin 按钮:钉住时图标取强调色,提示文字切换为 Unpin
-    fn pin_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+    /// Pin 按钮:钉住时图标取强调色,提示文字切换为 Unpin;
+    /// 动效进行期间每帧按进度重算图标姿态
+    fn pin_button(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let t = cx.theme();
-        let (tooltip, color) = if self.pinned {
-            ("Unpin", t.accent_foreground)
-        } else {
-            ("Pin", t.foreground)
-        };
-        self.icon_button_colored(
+        let progress = self.pin_progress(cx);
+        if progress < 1. {
+            window.request_animation_frame();
+        }
+        let pose = pin_pose(self.pinned, progress);
+        let icon = Icon::default()
+            .data(PIN_SVG)
+            .size_4()
+            .text_color(if pose.accent {
+                t.accent_foreground
+            } else {
+                t.foreground
+            })
+            .transform(
+                Transformation::translate(point(px(0.), px(pose.shift)))
+                    .with_rotation(radians(pose.tilt))
+                    .with_scaling(size(pose.scale, pose.scale)),
+            );
+        self.icon_button_with(
             "pin",
-            PIN_SVG,
-            tooltip,
-            color,
+            icon,
+            if self.pinned { "Unpin" } else { "Pin" },
             |this, window, cx| this.toggle_pin(window, cx),
             cx,
         )
@@ -783,6 +817,59 @@ fn blur_hides(hide_on_blur: bool, pinned: bool) -> bool {
     hide_on_blur && !pinned
 }
 
+/// Pin 图标在动效某一时刻的姿态
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PinPose {
+    // 竖直位移,单位 px,向下为正
+    shift: f32,
+    // 旋转角,单位弧度
+    tilt: f32,
+    scale: f32,
+    // 图标取强调色
+    accent: bool,
+}
+
+/// progress 取值 0..=1。
+/// 钉住:图钉抬起并倾斜,加速扎下,扎到底的瞬间换成强调色,再回弹一次归位;
+/// 解除:图钉被拔起,左右摆动,摆幅逐渐衰减,回到原位
+fn pin_pose(pinned: bool, progress: f32) -> PinPose {
+    let t = progress.clamp(0., 1.);
+    if !pinned {
+        return PinPose {
+            shift: -2.5 * (PI * t).sin(),
+            tilt: 0.38 * (4. * PI * t).sin() * (1. - t).powi(2),
+            scale: 1.,
+            accent: false,
+        };
+    }
+    if t < 0.4 {
+        let u = 1. - (1. - t / 0.4).powi(3);
+        PinPose {
+            shift: -3. * u,
+            tilt: -0.3 * u,
+            scale: 1. + 0.08 * u,
+            accent: false,
+        }
+    } else if t < 0.6 {
+        let u = ((t - 0.4) / 0.2).powi(2);
+        PinPose {
+            shift: -3. + 4.5 * u,
+            tilt: -0.3 * (1. - u),
+            scale: 1.08 - 0.16 * u,
+            accent: false,
+        }
+    } else {
+        let u = (t - 0.6) / 0.4;
+        let rebound = (1. - u).powi(2) * (1.5 * PI * u).cos();
+        PinPose {
+            shift: 1.5 * rebound,
+            tilt: 0.,
+            scale: 1. - 0.08 * rebound,
+            accent: true,
+        }
+    }
+}
+
 fn sort_index(mode: SortMode) -> usize {
     match mode {
         SortMode::LastEdited => 0,
@@ -807,7 +894,7 @@ fn rel_time(t: DateTime<Local>) -> String {
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let collapsed = self.collapsed;
         let sidebar_width = cx.global::<Config>().sidebar_width;
@@ -920,7 +1007,7 @@ impl Render for RootView {
                         |this, window, cx| this.open_settings(window, cx),
                         cx,
                     ))
-                    .child(self.pin_button(cx))
+                    .child(self.pin_button(window, cx))
             })
             .when(!collapsed, |this| {
                 this.child(
@@ -955,7 +1042,7 @@ impl Render for RootView {
                                             |this, window, cx| this.open_settings(window, cx),
                                             cx,
                                         ))
-                                        .child(self.pin_button(cx)),
+                                        .child(self.pin_button(window, cx)),
                                 )
                                 .child(self.icon_button(
                                     "toggle-sidebar",
@@ -1084,10 +1171,12 @@ impl Render for RootView {
             .font(crate::theme::app_font())
             .on_action(cx.listener(|this, _: &HideApp, window, cx| {
                 // 有可退出的状态时先退出状态,下一次 Escape 才隐藏窗口;
-                // 钉住期间 Escape 不隐藏窗口
+                // 钉住也是可退出的状态:第一次 Escape 解除钉住,第二次隐藏窗口
                 if this.renaming.is_some() {
                     this.cancel_rename(window, cx);
-                } else if !this.pinned {
+                } else if this.pinned {
+                    this.toggle_pin(window, cx);
+                } else {
                     this.hide(cx);
                 }
             }))
@@ -1291,7 +1380,7 @@ fn paste_line_above<M: InputModeKind>(
 
 #[cfg(test)]
 mod tests {
-    use super::{RootView, blur_hides};
+    use super::{PIN_MOTION, RootView, blur_hides, pin_pose};
     use crate::config::Config;
     use crate::keymap::{
         DeleteLine, DeleteNote, DuplicateLine, MoveLineDown, MoveLineUp, NewNote, RenameNote,
@@ -1468,16 +1557,31 @@ mod tests {
     }
 
     #[test]
-    fn pinned_escape_keeps_window_until_unpinned() {
+    fn pinned_escape_unpins_then_hides() {
         let cx = &mut TestAppContext::single();
         let dir = notes_dir("pin_escape");
         let (view, cx) = harness(cx, &dir);
         cx.update(|window, cx| view.update(cx, |this, cx| this.toggle_pin(window, cx)));
+        // 第一次 Escape 解除钉住,窗口保留
         cx.simulate_keystrokes("escape");
-        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 0));
-        // 改名中的 Escape 仍然只退出改名
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(!this.pinned);
+            assert_eq!(this.hide_requests, 0);
+        });
+        // 第二次 Escape 隐藏窗口
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 1));
+    }
+
+    #[test]
+    fn pinned_escape_while_renaming_cancels_rename_first() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("pin_escape_rename");
+        let (view, cx) = harness(cx, &dir);
         cx.update(|window, cx| {
             view.update(cx, |this, cx| {
+                this.toggle_pin(window, cx);
                 this.list_focus.focus(window, cx);
                 this.begin_rename(window, cx);
             });
@@ -1487,11 +1591,87 @@ mod tests {
         cx.update(|_, cx| {
             let this = view.read(cx);
             assert!(this.renaming.is_none());
+            assert!(this.pinned);
             assert_eq!(this.hide_requests, 0);
         });
-        cx.update(|window, cx| view.update(cx, |this, cx| this.toggle_pin(window, cx)));
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(!this.pinned);
+            assert_eq!(this.hide_requests, 0);
+        });
         cx.simulate_keystrokes("escape");
         cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 1));
+    }
+
+    #[test]
+    fn every_pin_toggle_restarts_button_motion() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("pin_motion");
+        let (view, cx) = harness(cx, &dir);
+        cx.update(|_, cx| assert_eq!(view.read(cx).pin_progress(cx), 1.));
+        // 快捷键钉住:动效从头开始,时间走完后静止
+        cx.simulate_keystrokes("cmd-p");
+        cx.update(|_, cx| assert_eq!(view.read(cx).pin_progress(cx), 0.));
+        cx.executor().advance_clock(PIN_MOTION / 2);
+        cx.update(|_, cx| {
+            let progress = view.read(cx).pin_progress(cx);
+            assert!((progress - 0.5).abs() < 1e-3);
+        });
+        cx.executor().advance_clock(PIN_MOTION);
+        cx.update(|_, cx| assert_eq!(view.read(cx).pin_progress(cx), 1.));
+        // Escape 解除钉住同样从头播放
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(!this.pinned);
+            assert_eq!(this.pin_progress(cx), 0.);
+        });
+        // 动效进行中再次切换,进度回到开头
+        cx.executor().advance_clock(PIN_MOTION / 2);
+        cx.update(|window, cx| view.update(cx, |this, cx| this.toggle_pin(window, cx)));
+        cx.update(|_, cx| assert_eq!(view.read(cx).pin_progress(cx), 0.));
+        // 动效期间绘制窗口不出错
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[test]
+    fn pin_pose_starts_and_ends_at_rest() {
+        for pinned in [true, false] {
+            let start = pin_pose(pinned, 0.);
+            let end = pin_pose(pinned, 1.);
+            for pose in [start, end] {
+                assert!(pose.shift.abs() < 1e-4);
+                assert!(pose.tilt.abs() < 1e-4);
+                assert!((pose.scale - 1.).abs() < 1e-4);
+            }
+            assert!(!start.accent);
+            assert_eq!(end.accent, pinned);
+        }
+    }
+
+    #[test]
+    fn pin_pose_is_continuous() {
+        // 相邻两帧(按 120Hz 计)之间姿态没有跳变
+        let steps = (PIN_MOTION.as_secs_f32() * 120.) as usize;
+        for pinned in [true, false] {
+            for i in 0..steps {
+                let a = pin_pose(pinned, i as f32 / steps as f32);
+                let b = pin_pose(pinned, (i + 1) as f32 / steps as f32);
+                assert!((a.shift - b.shift).abs() < 1., "shift at step {i}");
+                assert!((a.tilt - b.tilt).abs() < 0.1, "tilt at step {i}");
+                assert!((a.scale - b.scale).abs() < 0.03, "scale at step {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn pin_pose_takes_accent_color_at_impact() {
+        // 扎到底之前保持正文色,扎到底时图钉位于最低点
+        assert!(!pin_pose(true, 0.59).accent);
+        let impact = pin_pose(true, 0.6);
+        assert!(impact.accent);
+        assert!((impact.shift - 1.5).abs() < 1e-4);
     }
 
     #[test]
