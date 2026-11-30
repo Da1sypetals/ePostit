@@ -1,6 +1,5 @@
 use super::settings::SettingsView;
 use crate::config::{Config, SortMode};
-use crate::hotkey;
 use crate::keymap::*;
 use crate::store::{Note, Store};
 use chrono::{DateTime, Local};
@@ -60,8 +59,6 @@ pub struct RootView {
     settings: Option<Entity<SettingsView>>,
     dirty: bool,
     save_gen: u64,
-    window_active: bool,
-    hiding: bool,
     hide_requests: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -137,8 +134,6 @@ impl RootView {
             settings: None,
             dirty: false,
             save_gen: 0,
-            window_active: window.is_window_active(),
-            hiding: false,
             hide_requests: 0,
             _subscriptions: subscriptions,
         };
@@ -157,43 +152,10 @@ impl RootView {
         this
     }
 
-    /// 激活状态由 observe_window_activation 事件驱动:聚焦注销全局热键,
-    /// 失焦注册并按需隐藏;窗口隐藏时 render 不再执行,轮询会漏掉失焦。
-    /// 隐藏判定延迟 100ms 并检查 active_window:焦点在应用内窗口之间
-    /// 转移的过渡期间不触发隐藏
+    /// 窗口失焦时立即保存当前笔记,窗口正常保持显示
     fn on_activation_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = window.is_window_active();
-        if active == self.window_active || self.hiding {
-            return;
-        }
-        self.window_active = active;
-        if active {
-            hotkey::unregister();
-        } else {
-            hotkey::register();
-            if blur_hides(cx.global::<Config>().hide_on_blur, self.pinned) {
-                self.flush_save(cx);
-                let shown = crate::show_count();
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(100))
-                        .await;
-                    this.update_in(cx, |this, _, cx| {
-                        // 延迟窗口内发生的唤起会撤销本次隐藏;
-                        // 激活通知滞后时不能仅凭 active_window 判定
-                        let decided = cx.active_window().is_none()
-                            && !this.hiding
-                            && crate::show_count() == shown;
-                        if decided {
-                            this.hiding = true;
-                            crate::request_hide(cx);
-                            this.hiding = false;
-                        }
-                    })
-                    .ok();
-                })
-                .detach();
-            }
+        if !window.is_window_active() {
+            self.flush_save(cx);
         }
     }
 
@@ -301,6 +263,26 @@ impl RootView {
         cx.notify();
     }
 
+    fn is_search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    fn is_searching(&self, window: &Window, cx: &App) -> bool {
+        !self.collapsed && (!self.search_query.is_empty() || self.is_search_focused(window, cx))
+    }
+
+    /// 退出左侧搜索:清空关键词并在焦点位于搜索框时把焦点移回当前面板
+    fn exit_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_focused = self.is_search_focused(window, cx);
+        self.clear_search(window, cx);
+        if was_focused {
+            self.focus_active(window, cx);
+        }
+    }
+
     fn on_editor_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dirty = true;
         self.save_gen += 1;
@@ -329,16 +311,14 @@ impl RootView {
     }
 
     fn hide(&mut self, cx: &mut Context<Self>) {
-        self.hiding = true;
         self.renaming = None;
         self.rename_input = None;
         self.flush_save(cx);
         self.hide_requests += 1;
         crate::request_hide(cx);
-        self.hiding = false;
     }
 
-    /// 钉住后窗口置于浮动层,失焦不再隐藏窗口;
+    /// 钉住后窗口置于浮动层,解除时恢复普通层级;
     /// 每次切换都从头播放 Pin 按钮的动效
     fn toggle_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pinned = !self.pinned;
@@ -812,11 +792,6 @@ impl RootView {
     }
 }
 
-/// 失焦隐藏只在未钉住时生效
-fn blur_hides(hide_on_blur: bool, pinned: bool) -> bool {
-    hide_on_blur && !pinned
-}
-
 /// Pin 图标在动效某一时刻的姿态
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PinPose {
@@ -1169,14 +1144,16 @@ impl Render for RootView {
             .bg(t.background)
             .text_color(t.foreground)
             .font(crate::theme::app_font())
-            .on_action(cx.listener(|this, _: &HideApp, window, cx| {
-                // 有可退出的状态时先退出状态,下一次 Escape 才隐藏窗口;
-                // 钉住也是可退出的状态:第一次 Escape 解除钉住,第二次隐藏窗口
+            .on_action(cx.listener(|this, _: &HandleEscape, window, cx| {
+                // 逐层退出窗口内部状态:改名 -> 左侧搜索 -> 钉住;
+                // 无内部状态且设置开启 Escape 隐藏时才隐藏窗口
                 if this.renaming.is_some() {
                     this.cancel_rename(window, cx);
+                } else if this.is_searching(window, cx) {
+                    this.exit_search(window, cx);
                 } else if this.pinned {
                     this.toggle_pin(window, cx);
-                } else {
+                } else if cx.global::<Config>().hide_on_escape {
                     this.hide(cx);
                 }
             }))
@@ -1380,7 +1357,7 @@ fn paste_line_above<M: InputModeKind>(
 
 #[cfg(test)]
 mod tests {
-    use super::{PIN_MOTION, RootView, blur_hides, pin_pose};
+    use super::{PIN_MOTION, RootView, pin_pose};
     use crate::config::Config;
     use crate::keymap::{
         DeleteLine, DeleteNote, DuplicateLine, MoveLineDown, MoveLineUp, NewNote, RenameNote,
@@ -1425,7 +1402,6 @@ mod tests {
             cx.set_global(Config {
                 notes_dir: dir.clone(),
                 path: dir.join("config.toml"),
-                hide_on_blur: false,
                 ..Default::default()
             });
             crate::theme::apply(cx);
@@ -1442,6 +1418,12 @@ mod tests {
         cx.cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         (view, cx)
+    }
+
+    fn set_hide_on_escape(cx: &mut VisualTestContext, enabled: bool) {
+        cx.update(|_, cx| {
+            cx.global_mut::<Config>().hide_on_escape = enabled;
+        });
     }
 
     fn set_editor(view: &Entity<RootView>, cx: &mut VisualTestContext, text: &str) {
@@ -1481,14 +1463,120 @@ mod tests {
     }
 
     #[test]
-    fn escape_hides_and_flushes_immediately() {
+    fn escape_does_not_hide_by_default() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("escape_default");
+        let (view, cx) = harness(cx, &dir);
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 0));
+    }
+
+    #[test]
+    fn escape_hides_and_flushes_immediately_when_enabled() {
         let cx = &mut TestAppContext::single();
         let dir = notes_dir("escape");
         let (view, cx) = harness(cx, &dir);
+        set_hide_on_escape(cx, true);
         cx.simulate_input("pending text");
         cx.simulate_keystrokes("escape");
-        cx.update(|_, cx| assert!(view.read(cx).hide_requests >= 1));
+        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 1));
         assert!(note_files(&dir)[0].1.contains("pending text"));
+    }
+
+    #[test]
+    fn escape_exits_sidebar_search_when_focused() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("escape_search_focused");
+        let (view, cx) = harness(cx, &dir);
+        set_hide_on_escape(cx, true);
+        let note_a = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        cx.dispatch_action(NewNote);
+        let note_b = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        cx.update(|_, cx| {
+            view.update(cx, |this, _| {
+                let store = &this.store;
+                let note = this
+                    .notes
+                    .iter_mut()
+                    .find(|n| n.id == note_a)
+                    .expect("note a");
+                store.rename(note, "Alpha target");
+            });
+        });
+
+        type_search(&view, cx, "Alpha");
+        cx.update(|window, cx| {
+            let this = view.read(cx);
+            assert!(this.is_search_focused(window, cx));
+            assert!(this.note_matches(&note_a));
+            assert!(!this.note_matches(&note_b));
+        });
+
+        // 第一次 Escape 退出左侧搜索并清空关键词,不隐藏窗口
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let this = view.read(cx);
+            assert!(this.search_query.is_empty());
+            assert!(this.search_input.read(cx).value().is_empty());
+            assert!(!this.is_search_focused(window, cx));
+            assert!(this.note_matches(&note_a) && this.note_matches(&note_b));
+            assert_eq!(this.hide_requests, 0);
+        });
+
+        // 第二次 Escape 在开启设置的情况下才隐藏窗口
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 1));
+    }
+
+    #[test]
+    fn escape_exits_empty_focused_search_box_without_hiding() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("escape_search_empty");
+        let (view, cx) = harness(cx, &dir);
+        set_hide_on_escape(cx, true);
+        cx.update(|window, cx| {
+            let focus = view.read(cx).search_input.read(cx).focus_handle(cx).clone();
+            focus.focus(window, cx);
+        });
+        cx.update(|window, cx| assert!(view.read(cx).is_search_focused(window, cx)));
+
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let this = view.read(cx);
+            assert!(!this.is_search_focused(window, cx));
+            assert_eq!(this.hide_requests, 0);
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 1));
+    }
+
+    #[test]
+    fn escape_exits_sidebar_search_when_editor_focused() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("escape_search_unfocused");
+        let (view, cx) = harness(cx, &dir);
+        type_search(&view, cx, "needle");
+        // 点击正文切回编辑器,但左侧搜索词仍在生效
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| this.focus_editor(window, cx));
+        });
+        cx.update(|window, cx| {
+            let this = view.read(cx);
+            assert!(!this.is_search_focused(window, cx));
+            assert_eq!(this.search_query, "needle");
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(this.search_query.is_empty());
+            assert!(this.search_input.read(cx).value().is_empty());
+            assert_eq!(this.hide_requests, 0);
+        });
+        // 默认未开启 Escape 隐藏时,继续按 Escape 依然不隐藏
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 0));
     }
 
     #[test]
@@ -1532,6 +1620,7 @@ mod tests {
         let cx = &mut TestAppContext::single();
         let dir = notes_dir("escape_rename");
         let (view, cx) = harness(cx, &dir);
+        set_hide_on_escape(cx, true);
         cx.update(|window, cx| {
             view.update(cx, |this, cx| this.list_focus.focus(window, cx));
         });
@@ -1561,6 +1650,7 @@ mod tests {
         let cx = &mut TestAppContext::single();
         let dir = notes_dir("pin_escape");
         let (view, cx) = harness(cx, &dir);
+        set_hide_on_escape(cx, true);
         cx.update(|window, cx| view.update(cx, |this, cx| this.toggle_pin(window, cx)));
         // 第一次 Escape 解除钉住,窗口保留
         cx.simulate_keystrokes("escape");
@@ -1575,10 +1665,12 @@ mod tests {
     }
 
     #[test]
-    fn pinned_escape_while_renaming_cancels_rename_first() {
+    fn escape_cancels_rename_then_search_then_pin_then_hides() {
         let cx = &mut TestAppContext::single();
-        let dir = notes_dir("pin_escape_rename");
+        let dir = notes_dir("pin_escape_rename_search");
         let (view, cx) = harness(cx, &dir);
+        set_hide_on_escape(cx, true);
+        type_search(&view, cx, "Unt");
         cx.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.toggle_pin(window, cx);
@@ -1587,19 +1679,31 @@ mod tests {
             });
         });
         cx.update(|_, cx| assert!(view.read(cx).renaming.is_some()));
+        // 1: 取消改名
         cx.simulate_keystrokes("escape");
         cx.update(|_, cx| {
             let this = view.read(cx);
             assert!(this.renaming.is_none());
+            assert_eq!(this.search_query, "Unt");
             assert!(this.pinned);
             assert_eq!(this.hide_requests, 0);
         });
+        // 2: 退出左侧搜索
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(this.search_query.is_empty());
+            assert!(this.pinned);
+            assert_eq!(this.hide_requests, 0);
+        });
+        // 3: 解除钉住
         cx.simulate_keystrokes("escape");
         cx.update(|_, cx| {
             let this = view.read(cx);
             assert!(!this.pinned);
             assert_eq!(this.hide_requests, 0);
         });
+        // 4: 隐藏窗口
         cx.simulate_keystrokes("escape");
         cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 1));
     }
@@ -1675,13 +1779,6 @@ mod tests {
     }
 
     #[test]
-    fn blur_hides_only_when_unpinned() {
-        assert!(blur_hides(true, false));
-        assert!(!blur_hides(true, true));
-        assert!(!blur_hides(false, false));
-    }
-
-    #[test]
     fn cmd_w_does_not_hide() {
         let cx = &mut TestAppContext::single();
         let dir = notes_dir("cmd_w");
@@ -1691,15 +1788,16 @@ mod tests {
     }
 
     #[test]
-    fn settings_is_view_state_escape_hides() {
+    fn settings_is_view_state_escape_hides_when_enabled() {
         let cx = &mut TestAppContext::single();
         let dir = notes_dir("settings_pane");
         let (view, cx) = harness(cx, &dir);
+        set_hide_on_escape(cx, true);
         cx.update(|window, cx| {
             view.update(cx, |this, cx| this.open_settings(window, cx));
         });
         cx.update(|_, cx| assert!(view.read(cx).settings.is_some()));
-        // 设置只是编辑器区域的内容,Escape 直接隐藏窗口
+        // 设置只是编辑器区域的内容,开启 Escape 隐藏后 Escape 直接隐藏窗口
         cx.simulate_keystrokes("escape");
         cx.update(|_, cx| assert_eq!(view.read(cx).hide_requests, 1));
     }
@@ -1709,6 +1807,7 @@ mod tests {
         let cx = &mut TestAppContext::single();
         let dir = notes_dir("settings_wake");
         let (view, cx) = harness(cx, &dir);
+        set_hide_on_escape(cx, true);
         cx.update(|window, cx| {
             view.update(cx, |this, cx| this.open_settings(window, cx));
         });

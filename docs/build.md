@@ -27,4 +27,4 @@ The bundle declares `LSUIElement`, so the app registers as a menu bar utility wi
 ## Data and configuration
 
 - Notes live in `~/Library/Application Support/epostit/notes/<ULID>.md`. Titles are stored in YAML front matter, so duplicate titles are legal. Deleted notes move to `notes/.trash/`.
-- Configuration lives in `~/Library/Application Support/epostit/config.toml`. Editable keys: `hotkey`, `notes_dir`, `hide_on_blur`, `sidebar_width`, `sidebar_collapsed`, `sort`.
+- Configuration lives in `~/Library/Application Support/epostit/config.toml`. Editable keys: `hotkey`, `notes_dir`, `hide_on_escape`, `sidebar_width`, `sidebar_collapsed`, `sort`, `theme`.

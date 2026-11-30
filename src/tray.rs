@@ -58,7 +58,7 @@ pub fn install(cx: &mut App) {
             }
         });
     }
-    // 图标点击:左键切换窗口
+    // 图标点击:左键唤起并置顶窗口
     {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -69,7 +69,7 @@ pub fn install(cx: &mut App) {
                     ..
                 } = event
                 {
-                    let _ = tx.send_blocking(TrayAction::Toggle);
+                    let _ = tx.send_blocking(TrayAction::Show);
                 }
             }
         });
@@ -78,7 +78,6 @@ pub fn install(cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Ok(action) = rx.recv().await {
             cx.update(|cx| match action {
-                TrayAction::Toggle => crate::toggle_window(cx),
                 TrayAction::Show => crate::show_window(cx),
                 TrayAction::NewNote => crate::new_note(cx),
                 TrayAction::OpenStorage => crate::open_storage(cx),
@@ -90,7 +89,6 @@ pub fn install(cx: &mut App) {
 
 #[derive(Clone, Copy)]
 enum TrayAction {
-    Toggle,
     Show,
     NewNote,
     OpenStorage,

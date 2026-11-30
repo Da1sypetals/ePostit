@@ -7,7 +7,7 @@
 #   测试热键 cmd+; 只被测试实例注册,按键不会落到用户应用。
 #   每轮: System Events keystroke 发送真实组合键(与物理按键同路
 #   触发 Carbon 热键)唤起 -> CGWindowList 校验窗口在虚拟显示器内
-#   出现 -> 再按一次走 request_hide 完整路径隐藏
+#   显示,重复按热键窗口保持显示且不会触发隐藏
 # 用法: scripts/hotkey_e2e.sh [循环次数,默认 15]
 set -euo pipefail
 
@@ -105,20 +105,18 @@ echo "cold start: hidden launch, hotkey registered"
 
 for i in $(seq 1 "$CYCLES"); do
     send_key
-    wait_log_count "hotkey event" $((i * 2 - 1)) \
+    wait_log_count "hotkey event" "$i" \
         || { echo "FAIL: cycle $i, hotkey event not delivered"; exit 1; }
-    info=$(wait_window 1) || { echo "FAIL: cycle $i, hotkey did not wake the window"; exit 1; }
+    info=$(wait_window 1) || { echo "FAIL: cycle $i, window not onscreen"; exit 1; }
     read -r _ WX WY WW WH <<<"$info"
     check_in_vdisplay "$WX" "$WY" "$WW" "$WH" \
         || { echo "FAIL: cycle $i, window outside virtual display at $info"; exit 1; }
-    assert_not_frontmost
-    send_key
-    wait_log_count "hotkey event" $((i * 2)) \
-        || { echo "FAIL: cycle $i, second hotkey event not delivered"; exit 1; }
-    wait_window 0 >/dev/null || { echo "FAIL: cycle $i, hotkey did not hide the window"; exit 1; }
-    wait_log_count "request_hide" "$i" || { echo "FAIL: cycle $i, request_hide not logged"; exit 1; }
+    if grep -qF "request_hide" "$LOG" 2>/dev/null; then
+        echo "FAIL: cycle $i, hotkey unexpectedly triggered request_hide"
+        exit 1
+    fi
     assert_not_frontmost
     echo "cycle $i ok"
 done
 
-echo "PASS: $CYCLES keystroke wake + hide cycles, zero focus steals"
+echo "PASS: $CYCLES keystroke wake cycles, window stays onscreen, zero focus steals"

@@ -28,10 +28,8 @@ impl SortMode {
 pub struct Config {
     pub hotkey: String,
     pub notes_dir: PathBuf,
-    pub hide_on_blur: bool,
-    /// 唤起窗口时是否把窗口居中到鼠标所在显示屏;
-    /// 关闭后窗口在记忆的位置唤起,适合固定位置的工作流
-    pub follow_mouse: bool,
+    /// 手动按下 Escape 且无内部状态可退出时是否隐藏窗口
+    pub hide_on_escape: bool,
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     pub sort: SortMode,
@@ -50,8 +48,7 @@ impl Default for Config {
         Self {
             hotkey: "cmd-n".into(),
             notes_dir: default_notes_dir(),
-            hide_on_blur: true,
-            follow_mouse: true,
+            hide_on_escape: false,
             sidebar_width: 240.,
             sidebar_collapsed: false,
             sort: SortMode::LastEdited,
@@ -122,12 +119,29 @@ mod tests {
 
         let mut config = Config::load_from(&path);
         assert_eq!(config.hotkey, "cmd-n");
+        assert!(!config.hide_on_escape);
         config.hotkey = "cmd+alt+k".into();
+        config.hide_on_escape = true;
         config.save();
 
         let loaded = Config::load_from(&path);
         assert_eq!(loaded.hotkey, "cmd+alt+k");
         assert_eq!(loaded.path, path);
-        assert!(loaded.hide_on_blur);
+        assert!(loaded.hide_on_escape);
+    }
+
+    #[test]
+    fn load_ignores_unknown_keys() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-config")
+            .join("unknown_keys");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "hotkey = \"cmd+k\"\nunknown_flag = true\n").unwrap();
+
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.hotkey, "cmd+k");
+        assert!(!loaded.hide_on_escape);
     }
 }

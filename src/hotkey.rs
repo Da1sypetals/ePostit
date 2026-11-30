@@ -99,10 +99,8 @@ fn parse_code(key: &str) -> Code {
     }
 }
 
-/// Carbon 对按下与松开各派发一次事件,仅按下触发一次 toggle;
-/// 若松开也 toggle,窗口刚激活时松开事件会再次进入隐藏分支,
-/// 表现为唤起后瞬间又被隐藏
-fn is_toggle_event(ev: &GlobalHotKeyEvent) -> bool {
+/// Carbon 对按下与松开各派发一次事件,仅按下触发唤起
+fn is_pressed_event(ev: &GlobalHotKeyEvent) -> bool {
     ev.state == HotKeyState::Pressed
 }
 
@@ -122,7 +120,7 @@ pub fn install(cx: &mut App, hotkey_str: &str) {
     let (tx, rx) = async_channel::unbounded::<()>();
     std::thread::spawn(move || {
         while let Ok(ev) = GlobalHotKeyEvent::receiver().recv() {
-            if is_toggle_event(&ev) {
+            if is_pressed_event(&ev) {
                 crate::applog::line(format_args!("hotkey event id={}", ev.id));
                 let _ = tx.send_blocking(());
             }
@@ -131,23 +129,19 @@ pub fn install(cx: &mut App, hotkey_str: &str) {
     });
     cx.spawn(async move |cx| {
         while rx.recv().await.is_ok() {
-            // toggle 内的 panic 不能杀死事件循环,否则热键永久失效而进程仍存活;
+            // 唤起逻辑内的 panic 不能中断事件循环,否则热键永久失效而进程仍存活;
             // panic 本身仍经由默认 hook 输出到日志
             let _ = cx.update(|cx| {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::toggle_window(cx);
+                    crate::show_window(cx);
                 }));
             });
         }
     })
     .detach();
 
-    // 激活观察器只响应状态变化:后台启动(open -g、登录项 RunAtLoad)
-    // 且从未被激活过的进程收不到任何激活事件,注册会永远不发生,
-    // 按安装时的实际激活状态完成首次注册
-    if cx.active_window().is_none() {
-        register();
-    }
+    // 全局热键全程保持注册,窗口已聚焦时按下同样按鼠标所在显示器处理
+    register();
 }
 
 pub fn register() {
@@ -162,20 +156,6 @@ pub fn register() {
     manager.register(hotkey).expect("register hotkey");
     *registered = true;
     crate::applog::line(format_args!("registered id={}", hotkey.id()));
-}
-
-pub fn unregister() {
-    let mut registered = REGISTERED.lock().unwrap();
-    if !*registered {
-        return;
-    }
-    let (Some(hotkey), Some(manager)) = (*HOTKEY.lock().unwrap(), MANAGER.get()) else {
-        crate::applog::line("unregister skipped: no hotkey or manager");
-        return;
-    };
-    manager.unregister(hotkey).expect("unregister hotkey");
-    *registered = false;
-    crate::applog::line(format_args!("unregistered id={}", hotkey.id()));
 }
 
 /// 换绑:替换存储的按键;当前已注册时注销旧键并注册新键,
@@ -203,16 +183,15 @@ fn stored_hotkey() -> Option<HotKey> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_toggle_event, parse_hotkey, rebind, stored_hotkey};
+    use super::{is_pressed_event, parse_hotkey, rebind, stored_hotkey};
     #[cfg(target_os = "macos")]
     use global_hotkey::GlobalHotKeyManager;
     use global_hotkey::hotkey::{Code, HotKey, Modifiers};
     use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 
-    /// 按下触发 toggle,松开必须被丢弃;
-    /// Carbon 每按一次派发两个事件,松开再 toggle 会立即隐藏刚唤起的窗口
+    /// 仅按下事件触发唤起,松开事件忽略
     #[test]
-    fn only_pressed_events_toggle() {
+    fn only_pressed_events_trigger() {
         let pressed = GlobalHotKeyEvent {
             id: 1,
             state: HotKeyState::Pressed,
@@ -221,8 +200,8 @@ mod tests {
             id: 1,
             state: HotKeyState::Released,
         };
-        assert!(is_toggle_event(&pressed));
-        assert!(!is_toggle_event(&released));
+        assert!(is_pressed_event(&pressed));
+        assert!(!is_pressed_event(&released));
     }
 
     /// 设置面板写出的每个串必须解析回用户选中的键;

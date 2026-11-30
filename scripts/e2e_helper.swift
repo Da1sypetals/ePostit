@@ -35,8 +35,6 @@ case "writeconfig":
     // cmd+; 只在测试实例注册;按键落在其他应用时完全无副作用
     let text = """
     hotkey = "cmd+;"
-    follow_mouse = false
-
     """
     try! text.write(
         toFile: args[2] + "/config.toml",

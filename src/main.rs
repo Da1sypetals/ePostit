@@ -28,35 +28,18 @@ pub fn shared_root(cx: &App) -> Option<Entity<RootView>> {
         .and_then(|r| r.upgrade())
 }
 
-/// 保存当前笔记并隐藏整个应用
-pub fn hide_window(cx: &mut App) {
-    if let Some(root) = shared_root(cx) {
-        root.update(cx, |r, cx| r.flush_save(cx));
-    }
-    request_hide(cx);
-}
-
-/// 唤起计数,失焦延迟隐藏任务以它判定期间是否发生唤起
-static SHOW_REQUESTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub fn show_count() -> u64 {
-    SHOW_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
-}
-
 /// 请求隐藏应用;headless 测试平台没有真实窗口可隐藏,只记录请求
-/// 隐藏后窗口必然失焦,就地注册全局热键,不依赖激活观察或 render 的时序
 pub fn request_hide(cx: &mut App) {
     applog::line("request_hide");
-    hotkey::register();
     if !cfg!(test) {
         cx.hide();
     }
 }
 
-/// 显示并聚焦窗口,焦点进编辑器;
+/// 唤起并聚焦窗口:鼠标与窗口在同一块显示器时保持原位并排到最前,
+/// 在不同显示器时把窗口居中到鼠标所在显示器并排到最前;
 /// EPOSTIT_NO_ACTIVATE 下只把窗口排到最前,不激活应用
 pub fn show_window(cx: &mut App) {
-    SHOW_REQUESTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let Some(handle) = cx.global::<Shared>().window else {
         return;
     };
@@ -65,9 +48,7 @@ pub fn show_window(cx: &mut App) {
             unhide_without_activation();
             order_window_front(window);
         } else {
-            if cx.global::<Config>().follow_mouse {
-                move_window_to_mouse_screen(window);
-            }
+            reposition_for_mouse_screen(window);
             activate_app();
             window.activate_window();
         }
@@ -79,7 +60,6 @@ pub fn show_window(cx: &mut App) {
 
 /// 显示窗口并新建一条笔记
 pub fn new_note(cx: &mut App) {
-    SHOW_REQUESTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let Some(handle) = cx.global::<Shared>().window else {
         return;
     };
@@ -88,6 +68,7 @@ pub fn new_note(cx: &mut App) {
             unhide_without_activation();
             order_window_front(window);
         } else {
+            reposition_for_mouse_screen(window);
             activate_app();
             window.activate_window();
         }
@@ -104,24 +85,6 @@ pub fn open_storage(cx: &mut App) {
         .arg(dir)
         .spawn()
         .expect("open notes dir");
-}
-
-/// 开关式唤起:窗口可见且为 key 则隐藏,否则显示。
-/// 判定直接查询 NSWindow 的 isVisible/isKeyWindow 同步真值,
-/// 热键事件先于激活通知到达时不会误读滞后的激活标记
-pub fn toggle_window(cx: &mut App) {
-    let Some(handle) = cx.global::<Shared>().window else {
-        return;
-    };
-    let (visible, key) = cx
-        .update_window(handle, |_, window, _| window_visibility_state(window))
-        .unwrap_or((false, false));
-    // 不激活模式下窗口永远不会成为 key,以可见性为准
-    if visible && (key || no_activate()) {
-        hide_window(cx);
-    } else {
-        show_window(cx);
-    }
 }
 
 /// 置顶:钉住时把窗口层级提到浮动层,解除时恢复普通层级。
@@ -149,29 +112,6 @@ pub fn set_window_floating(window: &mut Window, floating: bool) {
 #[cfg(not(target_os = "macos"))]
 pub fn set_window_floating(_: &mut Window, _: bool) {}
 
-/// NSWindow 同步状态:是否在屏、是否 key window
-#[cfg(target_os = "macos")]
-fn window_visibility_state(window: &Window) -> (bool, bool) {
-    use objc2_app_kit::NSView;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return (false, false);
-    };
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return (false, false);
-    };
-    let nsview: &NSView = unsafe { &*appkit.ns_view.as_ptr().cast::<NSView>() };
-    match nsview.window() {
-        Some(nswindow) => (nswindow.isVisible(), nswindow.isKeyWindow()),
-        None => (false, false),
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn window_visibility_state(window: &Window) -> (bool, bool) {
-    (window.is_window_active(), window.is_window_active())
-}
-
 fn main() {
     enforce_single_instance();
     applog::init();
@@ -190,7 +130,7 @@ fn main() {
             hide_traffic_lights(window);
             persist_window_frame(window);
             let view = cx.new(|cx| RootView::new(store, window, cx));
-            // 窗口关闭请求一律拒绝:关闭入口已移除,隐藏只走 Escape、失焦与全局热键
+            // 窗口关闭请求一律拒绝:隐藏仅在开启 Escape 隐藏选项后由手动按下 Escape 触发
             window.on_window_should_close(cx, |_, _| false);
             view
         })
@@ -439,9 +379,77 @@ fn disable_titlebar_double_click() {
 #[cfg(not(target_os = "macos"))]
 fn disable_titlebar_double_click() {}
 
-/// 把窗口移动到鼠标所在显示屏的中央;找不到含鼠标的屏时不动
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScreenRect {
+    frame: Rect,
+    visible_frame: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Rect {
+    fn contains_half_open(self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    fn contains_closed(self, x: f64, y: f64) -> bool {
+        x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
+    }
+
+    fn intersection_area(self, other: Rect) -> f64 {
+        let left = self.x.max(other.x);
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = self.y.max(other.y);
+        let top = (self.y + self.height).min(other.y + other.height);
+        (right - left).max(0.0) * (top - bottom).max(0.0)
+    }
+}
+
+fn screen_index_for_point(screens: &[ScreenRect], x: f64, y: f64) -> Option<usize> {
+    screens
+        .iter()
+        .position(|s| s.frame.contains_half_open(x, y))
+        .or_else(|| screens.iter().position(|s| s.frame.contains_closed(x, y)))
+}
+
+fn screen_index_for_window(screens: &[ScreenRect], window_frame: Rect) -> Option<usize> {
+    screens
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, s.frame.intersection_area(window_frame)))
+        .filter(|(_, area)| *area > 0.0)
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+}
+
+/// 鼠标与窗口在同一显示器时返回 None,保持窗口原位;
+/// 鼠标与窗口在不同显示器(或窗口不在任何显示器内)时返回鼠标所在显示器可见区域居中的原点
+fn target_origin_for_mouse_screen(
+    screens: &[ScreenRect],
+    mouse: (f64, f64),
+    window_frame: Rect,
+) -> Option<(f64, f64)> {
+    let mouse_idx = screen_index_for_point(screens, mouse.0, mouse.1)?;
+    if screen_index_for_window(screens, window_frame) == Some(mouse_idx) {
+        return None;
+    }
+    let vf = screens[mouse_idx].visible_frame;
+    Some((
+        vf.x + (vf.width - window_frame.width) / 2.0,
+        vf.y + (vf.height - window_frame.height) / 2.0,
+    ))
+}
+
+/// 鼠标与窗口不在同一显示器时,把窗口移动到鼠标所在显示器的可见区域中央;
+/// 在同一显示器或找不到含鼠标的显示器时保持窗口原位
 #[cfg(target_os = "macos")]
-fn move_window_to_mouse_screen(window: &mut Window) {
+fn reposition_for_mouse_screen(window: &mut Window) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSEvent, NSScreen, NSView};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -456,29 +464,43 @@ fn move_window_to_mouse_screen(window: &mut Window) {
         return;
     };
     let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let screens: Vec<ScreenRect> = NSScreen::screens(mtm)
+        .iter()
+        .map(|screen| {
+            let f = screen.frame();
+            let vf = screen.visibleFrame();
+            ScreenRect {
+                frame: Rect {
+                    x: f.origin.x,
+                    y: f.origin.y,
+                    width: f.size.width,
+                    height: f.size.height,
+                },
+                visible_frame: Rect {
+                    x: vf.origin.x,
+                    y: vf.origin.y,
+                    width: vf.size.width,
+                    height: vf.size.height,
+                },
+            }
+        })
+        .collect();
+    let wf = nswindow.frame();
+    let window_frame = Rect {
+        x: wf.origin.x,
+        y: wf.origin.y,
+        width: wf.size.width,
+        height: wf.size.height,
+    };
     let mouse = NSEvent::mouseLocation();
-    for screen in NSScreen::screens(mtm).iter() {
-        let f = screen.frame();
-        let contains = mouse.x >= f.origin.x
-            && mouse.x < f.origin.x + f.size.width
-            && mouse.y >= f.origin.y
-            && mouse.y < f.origin.y + f.size.height;
-        if !contains {
-            continue;
-        }
-        let vf = screen.visibleFrame();
-        let wf = nswindow.frame();
-        let origin = objc2_foundation::NSPoint::new(
-            vf.origin.x + (vf.size.width - wf.size.width) / 2.0,
-            vf.origin.y + (vf.size.height - wf.size.height) / 2.0,
-        );
-        nswindow.setFrameOrigin(origin);
-        return;
+    if let Some((x, y)) = target_origin_for_mouse_screen(&screens, (mouse.x, mouse.y), window_frame)
+    {
+        nswindow.setFrameOrigin(objc2_foundation::NSPoint::new(x, y));
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn move_window_to_mouse_screen(_: &mut Window) {}
+fn reposition_for_mouse_screen(_: &mut Window) {}
 
 /// 隐藏 Dock 图标,成为菜单栏常驻应用
 #[cfg(target_os = "macos")]
@@ -492,3 +514,110 @@ fn set_accessory() {
 
 #[cfg(not(target_os = "macos"))]
 fn set_accessory() {}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rect, ScreenRect, target_origin_for_mouse_screen};
+
+    fn two_screens() -> [ScreenRect; 2] {
+        [
+            ScreenRect {
+                frame: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                },
+                visible_frame: Rect {
+                    x: 0.0,
+                    y: 40.0,
+                    width: 1920.0,
+                    height: 1015.0,
+                },
+            },
+            ScreenRect {
+                frame: Rect {
+                    x: 1920.0,
+                    y: 0.0,
+                    width: 2560.0,
+                    height: 1440.0,
+                },
+                visible_frame: Rect {
+                    x: 1920.0,
+                    y: 0.0,
+                    width: 2560.0,
+                    height: 1415.0,
+                },
+            },
+        ]
+    }
+
+    #[test]
+    fn same_screen_keeps_window_position() {
+        let screens = two_screens();
+        let window = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 880.0,
+            height: 560.0,
+        };
+        assert_eq!(
+            target_origin_for_mouse_screen(&screens, (1500.0, 500.0), window),
+            None
+        );
+    }
+
+    #[test]
+    fn different_screen_centers_on_mouse_screen() {
+        let screens = two_screens();
+        let window = Rect {
+            x: 100.0,
+            y: 200.0,
+            width: 880.0,
+            height: 560.0,
+        };
+        let target = target_origin_for_mouse_screen(&screens, (2200.0, 700.0), window);
+        assert_eq!(
+            target,
+            Some((1920.0 + (2560.0 - 880.0) / 2.0, (1415.0 - 560.0) / 2.0))
+        );
+    }
+
+    #[test]
+    fn straddling_window_uses_majority_screen() {
+        let screens = two_screens();
+        // 窗口跨两屏,主体(680px)在左屏,小部分(200px)在右屏
+        let window = Rect {
+            x: 1240.0,
+            y: 200.0,
+            width: 880.0,
+            height: 560.0,
+        };
+        // 鼠标在左屏:与窗口主体同屏,保持原位
+        assert_eq!(
+            target_origin_for_mouse_screen(&screens, (500.0, 500.0), window),
+            None
+        );
+        // 鼠标在右屏:与窗口主体不同屏,居中到右屏
+        assert_eq!(
+            target_origin_for_mouse_screen(&screens, (2500.0, 500.0), window),
+            Some((1920.0 + (2560.0 - 880.0) / 2.0, (1415.0 - 560.0) / 2.0))
+        );
+    }
+
+    #[test]
+    fn offscreen_window_centers_on_mouse_screen() {
+        let screens = two_screens();
+        let window = Rect {
+            x: -2000.0,
+            y: 200.0,
+            width: 880.0,
+            height: 560.0,
+        };
+        let target = target_origin_for_mouse_screen(&screens, (500.0, 500.0), window);
+        assert_eq!(
+            target,
+            Some(((1920.0 - 880.0) / 2.0, 40.0 + (1015.0 - 560.0) / 2.0))
+        );
+    }
+}

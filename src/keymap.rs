@@ -3,7 +3,7 @@ use gpui_kit::*;
 gpui_kit::actions!(
     epostit,
     [
-        HideApp,
+        HandleEscape,
         NewNote,
         QuitApp,
         ToggleSidebar,
@@ -31,7 +31,7 @@ const CONTEXTS: [&str; 3] = [APP_CONTEXT, LIST_CONTEXT, "List"];
 pub fn bind(cx: &mut App) {
     for ctx in CONTEXTS {
         cx.bind_keys([
-            KeyBinding::new("escape", HideApp, Some(ctx)),
+            KeyBinding::new("escape", HandleEscape, Some(ctx)),
             KeyBinding::new("cmd-q", QuitApp, Some(ctx)),
         ]);
     }

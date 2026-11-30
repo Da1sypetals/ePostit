@@ -81,6 +81,7 @@ fn compose_hotkey(mod1: &str, mod2: Option<&str>, key: &str) -> Option<String> {
 
 pub struct SettingsView {
     launch_at_login: bool,
+    hide_on_escape: bool,
     theme_select: Entity<SelectState<Vec<SharedString>>>,
     mod1: Entity<SelectState<Vec<SharedString>>>,
     mod2: Entity<SelectState<Vec<SharedString>>>,
@@ -150,6 +151,7 @@ impl SettingsView {
         ];
         Self {
             launch_at_login: crate::login_item::is_enabled(),
+            hide_on_escape: cx.global::<Config>().hide_on_escape,
             theme_select,
             mod1,
             mod2,
@@ -213,12 +215,20 @@ impl SettingsView {
         crate::login_item::set_enabled(enabled);
         cx.notify();
     }
+
+    fn toggle_hide_on_escape(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.hide_on_escape = enabled;
+        cx.global_mut::<Config>().hide_on_escape = enabled;
+        cx.global::<Config>().save();
+        cx.notify();
+    }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
-        let view = cx.entity().downgrade();
+        let view_login = cx.entity().downgrade();
+        let view_escape = cx.entity().downgrade();
         v_flex()
             .size_full()
             .bg(t.background)
@@ -232,7 +242,18 @@ impl Render for SettingsView {
                     .label("Launch at login")
                     .checked(self.launch_at_login)
                     .on_click(move |checked, _, cx| {
-                        view.update(cx, |this, cx| this.toggle_login(*checked, cx))
+                        view_login
+                            .update(cx, |this, cx| this.toggle_login(*checked, cx))
+                            .ok();
+                    }),
+            )
+            .child(
+                Checkbox::new("hide-on-escape")
+                    .label("Hide window on Escape")
+                    .checked(self.hide_on_escape)
+                    .on_click(move |checked, _, cx| {
+                        view_escape
+                            .update(cx, |this, cx| this.toggle_hide_on_escape(*checked, cx))
                             .ok();
                     }),
             )
@@ -438,5 +459,31 @@ mod tests {
         });
         let saved = Config::load_from(&config_dir("theme").join("config.toml"));
         assert_eq!(saved.theme, "forest");
+    }
+
+    #[test]
+    fn hide_on_escape_toggle_updates_config_and_persists() {
+        let cx = &mut TestAppContext::single();
+        let (view, cx) = harness(cx, "hide_on_escape", "cmd-n");
+        cx.update(|_, cx| {
+            assert!(!view.read(cx).hide_on_escape);
+            assert!(!cx.global::<Config>().hide_on_escape);
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| this.toggle_hide_on_escape(true, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|_, cx| {
+            assert!(view.read(cx).hide_on_escape);
+            assert!(cx.global::<Config>().hide_on_escape);
+        });
+        let saved = Config::load_from(&config_dir("hide_on_escape").join("config.toml"));
+        assert!(saved.hide_on_escape);
+
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| this.toggle_hide_on_escape(false, cx));
+        });
+        let saved = Config::load_from(&config_dir("hide_on_escape").join("config.toml"));
+        assert!(!saved.hide_on_escape);
     }
 }
