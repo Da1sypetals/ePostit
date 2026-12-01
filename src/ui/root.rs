@@ -15,6 +15,7 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, Icon, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::f32::consts::PI;
 use std::ops::Range;
@@ -30,6 +31,7 @@ const CROSS_SVG: &[u8] = include_bytes!("../../assets/icons/cross.svg");
 const LOCK_SVG: &[u8] = include_bytes!("../../assets/icons/lock.svg");
 const SETTINGS_SVG: &[u8] = include_bytes!("../../assets/icons/settings.svg");
 const PIN_SVG: &[u8] = include_bytes!("../../assets/icons/pin.svg");
+const CORNER_SVG: &[u8] = include_bytes!("../../assets/icons/corner.svg");
 const RAIL_WIDTH: f32 = 48.;
 const TOOLTIP_DELAY: Duration = Duration::from_secs(1);
 const PIN_MOTION: Duration = Duration::from_millis(460);
@@ -46,6 +48,8 @@ pub struct RootView {
     pinned: bool,
     // 最近一次钉住或解除的时刻,Pin 按钮动效的进度由它计算
     pin_motion_start: Option<Instant>,
+    // 置顶的笔记 id,最近的在前;置顶条目排在列表最上面
+    pinned_notes: Vec<String>,
     renaming: Option<String>,
     rename_input: Option<Entity<InputState>>,
     show_archived: bool,
@@ -122,6 +126,7 @@ impl RootView {
             collapsed: cx.global::<Config>().sidebar_collapsed,
             pinned: false,
             pin_motion_start: None,
+            pinned_notes: Vec::new(),
             renaming: None,
             rename_input: None,
             show_archived: false,
@@ -138,6 +143,20 @@ impl RootView {
             _subscriptions: subscriptions,
         };
         this.notes = this.store.scan();
+        // 恢复上次的置顶顺序,文件已删除或已归档的条目不再参与置顶
+        let saved_pins = cx.global::<Config>().pinned_notes.clone();
+        this.pinned_notes = saved_pins
+            .iter()
+            .filter(|id| {
+                this.notes
+                    .iter()
+                    .any(|n| &n.id == *id && !n.archived)
+            })
+            .cloned()
+            .collect();
+        if this.pinned_notes != saved_pins {
+            this.persist_pinned(cx);
+        }
         this.sort_notes();
         let first = this.notes.first().map(|n| n.id.clone());
         match first {
@@ -163,12 +182,21 @@ impl RootView {
         self.notes.iter().find(|n| n.id == id)
     }
 
+    /// 置顶的笔记排在其余笔记前面,置顶之间按钉住的先后排序,最近的在前
     fn sort_notes(&mut self) {
-        match self.sort_mode {
-            SortMode::LastEdited => self.notes.sort_by(|a, b| b.modified.cmp(&a.modified)),
-            SortMode::Created => self.notes.sort_by(|a, b| b.created.cmp(&a.created)),
-            SortMode::Title => self.notes.sort_by(|a, b| a.title.cmp(&b.title)),
-        }
+        let mode = self.sort_mode;
+        let pinned = self.pinned_notes.clone();
+        let rank = |id: &str| pinned.iter().position(|p| p == id);
+        self.notes.sort_by(|a, b| match (rank(&a.id), rank(&b.id)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => match mode {
+                SortMode::LastEdited => b.modified.cmp(&a.modified),
+                SortMode::Created => b.created.cmp(&a.created),
+                SortMode::Title => a.title.cmp(&b.title),
+            },
+        });
     }
 
     /// 切换笔记:先保存当前,再载入目标正文;设置面板随之退出,
@@ -327,6 +355,25 @@ impl RootView {
         cx.notify();
     }
 
+    /// 笔记置顶:钉住后排到列表最上面,解除后回到排序中的原位置
+    fn toggle_note_pin(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.pinned_notes.iter().position(|p| p == id) {
+            self.pinned_notes.remove(pos);
+        } else {
+            self.pinned_notes.insert(0, id.to_string());
+        }
+        self.sort_notes();
+        self.persist_pinned(cx);
+        cx.notify();
+    }
+
+    /// 置顶列表写入配置,重启后按同样的顺序恢复
+    fn persist_pinned(&self, cx: &mut Context<Self>) {
+        let config = cx.global_mut::<Config>();
+        config.pinned_notes = self.pinned_notes.clone();
+        config.save();
+    }
+
     /// Pin 按钮动效的进度,取值 0..=1,1 表示静止
     fn pin_progress(&self, cx: &App) -> f32 {
         if cx.reduce_motion() {
@@ -439,6 +486,12 @@ impl RootView {
             .expect("archive note");
         let archived = !note.archived;
         store.set_archived(note, archived);
+        // 归档条目进入归档区,不再参与置顶
+        if archived {
+            self.pinned_notes.retain(|p| p != id);
+            self.sort_notes();
+            self.persist_pinned(cx);
+        }
         cx.notify();
     }
 
@@ -472,6 +525,10 @@ impl RootView {
         let note = self.note(id).expect("delete note").clone();
         self.store.trash(&note);
         self.notes.retain(|n| n.id != id);
+        if self.pinned_notes.iter().any(|p| p == id) {
+            self.pinned_notes.retain(|p| p != id);
+            self.persist_pinned(cx);
+        }
         if self.renaming.as_deref() == Some(id) {
             self.renaming = None;
             self.rename_input = None;
@@ -612,6 +669,22 @@ impl RootView {
         on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let icon = Icon::default()
+            .data(svg)
+            .size_3p5()
+            .text_color(cx.theme().foreground);
+        self.row_button_with(id, icon, tooltip, on, cx)
+    }
+
+    /// 条目按钮,图标由调用方构造
+    fn row_button_with(
+        &self,
+        id: impl Into<ElementId>,
+        icon: Icon,
+        tooltip: &'static str,
+        on: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let t = cx.theme();
         div()
             .id(id)
@@ -619,12 +692,7 @@ impl RootView {
             .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(t.sidebar_accent))
-            .child(
-                Icon::default()
-                    .data(svg)
-                    .size_3p5()
-                    .text_color(t.foreground),
-            )
+            .child(icon)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -636,6 +704,28 @@ impl RootView {
                 gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
             })
             .tooltip_show_delay(TOOLTIP_DELAY)
+    }
+
+    /// 条目上的置顶按钮:置顶时取强调色,提示文字切换为 Unpin
+    fn note_pin_button(&self, ix: usize, note_id: &str, cx: &Context<Self>) -> Stateful<Div> {
+        let t = cx.theme();
+        let pinned = self.pinned_notes.iter().any(|p| p == note_id);
+        let icon = Icon::default()
+            .data(PIN_SVG)
+            .size_3p5()
+            .text_color(if pinned {
+                t.accent_foreground
+            } else {
+                t.foreground
+            });
+        let note_id = note_id.to_string();
+        self.row_button_with(
+            ("pin", ix),
+            icon,
+            if pinned { "Unpin" } else { "Pin" },
+            move |this, _, cx| this.toggle_note_pin(&note_id, cx),
+            cx,
+        )
     }
 
     /// 对当前聚焦的输入组件执行整行操作
@@ -693,6 +783,7 @@ impl RootView {
         let t = cx.theme();
         let id = note.id.clone();
         let archived = note.archived;
+        let pinned = self.pinned_notes.iter().any(|p| p == &note.id);
         let hovered = self.hovered_row.as_deref() == Some(note.id.as_str());
         let selected = self.current.as_deref() == Some(note.id.as_str());
         let renaming = self.renaming.as_deref() == Some(note.id.as_str());
@@ -702,6 +793,7 @@ impl RootView {
         let delete_id = id.clone();
         h_flex()
             .id(("note", ix))
+            .relative()
             .px_4()
             .w_full()
             .h(px(54.))
@@ -776,18 +868,33 @@ impl RootView {
                                     move |this, _, cx| this.toggle_archive(&archive_id, cx),
                                     cx,
                                 ))
-                                .child(self.row_button(
-                                    ("delete", ix),
-                                    DELETE_SVG,
-                                    "Delete",
-                                    move |this, window, cx| {
-                                        this.request_delete(&delete_id, window, cx)
-                                    },
-                                    cx,
-                                )),
+                                .child(if archived {
+                                    self.row_button(
+                                        ("delete", ix),
+                                        DELETE_SVG,
+                                        "Delete",
+                                        move |this, window, cx| {
+                                            this.request_delete(&delete_id, window, cx)
+                                        },
+                                        cx,
+                                    )
+                                } else {
+                                    self.note_pin_button(ix, &note.id, cx)
+                                }),
                         )
                     })
                 }
+            })
+            // 置顶条目左上角的三角标记,斜线左上方加深
+            .when(pinned, |this| {
+                this.child(
+                    div().absolute().top_0().left_0().child(
+                        Icon::default()
+                            .data(CORNER_SVG)
+                            .with_size(px(18.))
+                            .text_color(t.foreground.opacity(0.18)),
+                    ),
+                )
             })
     }
 }
@@ -1358,7 +1465,7 @@ fn paste_line_above<M: InputModeKind>(
 #[cfg(test)]
 mod tests {
     use super::{PIN_MOTION, RootView, pin_pose};
-    use crate::config::Config;
+    use crate::config::{Config, SortMode};
     use crate::keymap::{
         DeleteLine, DeleteNote, DuplicateLine, MoveLineDown, MoveLineUp, NewNote, RenameNote,
         SmartCopy, SmartCut, SmartPaste,
@@ -1397,13 +1504,25 @@ mod tests {
         cx: &'a mut TestAppContext,
         dir: &PathBuf,
     ) -> (Entity<RootView>, &'a mut VisualTestContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            cx.set_global(Config {
+        harness_with(
+            cx,
+            dir,
+            Config {
                 notes_dir: dir.clone(),
                 path: dir.join("config.toml"),
                 ..Default::default()
-            });
+            },
+        )
+    }
+
+    fn harness_with<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &PathBuf,
+        config: Config,
+    ) -> (Entity<RootView>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(config);
             crate::theme::apply(cx);
             crate::keymap::bind(cx);
         });
@@ -1447,6 +1566,32 @@ mod tests {
 
     fn editor_value(view: &Entity<RootView>, cx: &mut VisualTestContext) -> String {
         cx.update(|_, cx| view.read(cx).editor.read(cx).value().to_string())
+    }
+
+    fn note_titles(view: &Entity<RootView>, cx: &mut VisualTestContext) -> Vec<String> {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .notes
+                .iter()
+                .map(|n| n.title.clone())
+                .collect()
+        })
+    }
+
+    fn pin_note(view: &Entity<RootView>, cx: &mut VisualTestContext, title: &str) {
+        let title = title.to_string();
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                let id = this
+                    .notes
+                    .iter()
+                    .find(|n| n.title == title)
+                    .expect("note to pin")
+                    .id
+                    .clone();
+                this.toggle_note_pin(&id, cx);
+            });
+        });
     }
 
     #[test]
@@ -1591,6 +1736,113 @@ mod tests {
             assert!(this.notes.iter().all(|n| n.title == "Untitled"));
         });
         assert_eq!(note_files(&dir).len(), 2);
+    }
+
+    #[test]
+    fn pinned_notes_stay_on_top_in_pin_order() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("note_pin_order");
+        let (view, cx) = harness(cx, &dir);
+        cx.dispatch_action(NewNote);
+        cx.dispatch_action(NewNote);
+        let ids: Vec<String> =
+            cx.update(|_, cx| view.read(cx).notes.iter().map(|n| n.id.clone()).collect());
+        for (id, title) in ids.iter().zip(["Alpha", "Beta", "Gamma"]) {
+            cx.update(|_, cx| {
+                view.update(cx, |this, _| {
+                    let store = &this.store;
+                    let note = this.notes.iter_mut().find(|n| &n.id == id).expect("note");
+                    store.rename(note, title);
+                });
+            });
+        }
+        cx.update(|_, cx| view.update(cx, |this, cx| this.set_sort(SortMode::Title, cx)));
+        assert_eq!(note_titles(&view, cx), ["Alpha", "Beta", "Gamma"]);
+
+        pin_note(&view, cx, "Gamma");
+        assert_eq!(note_titles(&view, cx), ["Gamma", "Alpha", "Beta"]);
+        // 后钉住的排在最前
+        pin_note(&view, cx, "Beta");
+        assert_eq!(note_titles(&view, cx), ["Beta", "Gamma", "Alpha"]);
+        // 解除置顶后回到标题排序中的原位置
+        pin_note(&view, cx, "Beta");
+        assert_eq!(note_titles(&view, cx), ["Gamma", "Alpha", "Beta"]);
+        pin_note(&view, cx, "Gamma");
+        assert_eq!(note_titles(&view, cx), ["Alpha", "Beta", "Gamma"]);
+    }
+
+    #[test]
+    fn archiving_pinned_note_clears_pin() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("note_pin_archive");
+        let (view, cx) = harness(cx, &dir);
+        let id = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| this.toggle_note_pin(&id, cx));
+        });
+        cx.update(|_, cx| assert_eq!(view.read(cx).pinned_notes, [id.clone()]));
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| this.toggle_archive(&id, cx));
+        });
+        cx.update(|_, cx| assert!(view.read(cx).pinned_notes.is_empty()));
+    }
+
+    #[test]
+    fn deleting_pinned_note_clears_pin() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("note_pin_delete");
+        let (view, cx) = harness(cx, &dir);
+        cx.dispatch_action(NewNote);
+        let id = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| this.toggle_note_pin(&id, cx));
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| this.delete_note(&id, window, cx));
+        });
+        cx.update(|_, cx| assert!(view.read(cx).pinned_notes.is_empty()));
+    }
+
+    #[test]
+    fn pinning_writes_config() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("note_pin_persist");
+        let (view, cx) = harness(cx, &dir);
+        let id = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| this.toggle_note_pin(&id, cx));
+        });
+        let saved = Config::load_from(&dir.join("config.toml"));
+        assert_eq!(saved.pinned_notes, [id]);
+    }
+
+    #[test]
+    fn startup_restores_pinned_order_from_config() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("note_pin_restore");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(dir.clone());
+        let a = store.create();
+        let b = store.create();
+        let config = Config {
+            notes_dir: dir.clone(),
+            path: dir.join("config.toml"),
+            // 先钉 a 后钉 b,a 在前;不存在的 id 应在启动时丢弃
+            pinned_notes: vec![a.id.clone(), b.id.clone(), "missing".into()],
+            ..Default::default()
+        };
+        config.save();
+
+        let (view, cx) = harness_with(cx, &dir, Config::load_from(&config.path));
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert_eq!(this.pinned_notes, [a.id.clone(), b.id.clone()]);
+            let order: Vec<&str> = this.notes.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(order, [a.id.as_str(), b.id.as_str()]);
+        });
+        // 清理后的列表写回配置
+        let saved = Config::load_from(&config.path);
+        assert_eq!(saved.pinned_notes, [a.id, b.id]);
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub struct Config {
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     pub sort: SortMode,
+    /// 置顶笔记的 id,最近的在前;重启后按这个顺序恢复
+    pub pinned_notes: Vec<String>,
     /// theme.json 中的主题名:morganite、forest、dawn、nocturne
     pub theme: String,
     /// 配置文件自身的路径,save 只写入该路径;
@@ -52,6 +54,7 @@ impl Default for Config {
             sidebar_width: 240.,
             sidebar_collapsed: false,
             sort: SortMode::LastEdited,
+            pinned_notes: Vec::new(),
             theme: "morganite".into(),
             path: config_path(),
         }
