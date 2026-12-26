@@ -994,7 +994,7 @@ impl RootView {
         }
     }
 
-    /// 空文件夹直接删除;非空文件夹弹窗选择释放笔记到顶层或连同笔记全部移入回收站
+    /// 删除文件夹先弹确认框;非空文件夹额外提供释放笔记到顶层或全部移入回收站两个选项
     fn request_delete_folder(
         &mut self,
         folder_id: &str,
@@ -1007,13 +1007,26 @@ impl RootView {
             .iter()
             .filter(|n| n.folder_id.as_deref() == Some(folder_id))
             .count();
-        if count == 0 {
-            self.delete_folder(folder_id, false, window, cx);
-            return;
-        }
         let title = folder.title.clone();
         let fid = folder_id.to_string();
         let view = cx.entity();
+        if count == 0 {
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let view = view.clone();
+                let fid = fid.clone();
+                alert
+                    .title("Delete folder?")
+                    .description(format!("\"{title}\" will be moved to trash."))
+                    .show_cancel(true)
+                    .ok_text("Delete")
+                    .ok_variant(ButtonVariant::Danger)
+                    .on_ok(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.delete_folder(&fid, false, window, cx));
+                        true
+                    })
+            });
+            return;
+        }
         window.open_dialog(cx, move |dialog, _, _| {
             let view_cancel = view.clone();
             let view_keep = view.clone();
@@ -4007,7 +4020,7 @@ mod tests {
         cx.update(|_, cx| {
             assert!(view.read(cx).renaming.is_none());
         });
-        // 文件夹为空时按 Cmd+Backspace 直接删除文件夹,current 笔记不受影响
+        // 空文件夹按 Cmd+Backspace 同样弹出确认框,确认前文件夹与 current 笔记均保留
         cx.update(|window, cx| {
             view.update(cx, |this, cx| {
                 this.selected_row = Some(RowTarget::Folder(fid.clone()));
@@ -4016,7 +4029,19 @@ mod tests {
         });
         cx.dispatch_action(DeleteNote);
         cx.update(|window, cx| {
-            assert!(!window.has_active_dialog(cx));
+            assert!(window.has_active_dialog(cx));
+            let this = view.read(cx);
+            assert!(this.folder(&fid).is_some());
+            assert!(this.note(&note_id).is_some());
+            window.close_all_dialogs(cx);
+        });
+        // 确认删除后文件夹移除,current 笔记不受影响
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.delete_folder(&fid, false, window, cx);
+            });
+        });
+        cx.update(|_, cx| {
             let this = view.read(cx);
             assert!(this.folders.is_empty());
             assert!(this.note(&note_id).is_some());
