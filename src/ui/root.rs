@@ -3673,6 +3673,17 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_d_deletes_character_after_cursor() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("ctrl_d_delete");
+        let (view, cx) = harness(cx, &dir);
+        set_editor(&view, cx, "abcd");
+        set_cursor(&view, cx, 1);
+        cx.simulate_keystrokes("ctrl-d");
+        assert_eq!(editor_value(&view, cx), "acd");
+    }
+
+    #[test]
     fn folder_archive_moves_note_to_top_level_and_clears_pin() {
         let cx = &mut TestAppContext::single();
         let dir = notes_dir("folder_archive_top");

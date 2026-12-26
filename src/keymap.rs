@@ -44,6 +44,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-shift-d", DuplicateLine, Some("Input")),
         KeyBinding::new("alt-up", MoveLineUp, Some("Input")),
         KeyBinding::new("alt-down", MoveLineDown, Some("Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-d", gpui_kit::base::input::Delete, Some("Input")),
     ]);
     // 侧栏列表焦点下的动作
     cx.bind_keys([
