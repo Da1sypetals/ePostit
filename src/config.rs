@@ -1,5 +1,6 @@
 use gpui_kit::Global;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +34,12 @@ pub struct Config {
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
     pub sort: SortMode,
-    /// 置顶笔记的 id,最近的在前;重启后按这个顺序恢复
-    pub pinned_notes: Vec<String>,
+    /// 顶层置顶条目的 id(包含顶层笔记与文件夹),最近的在前;重启后按这个顺序恢复
+    pub pinned_top: Vec<String>,
+    /// 各文件夹内已置顶笔记的 id,最近的在前
+    pub pinned_in_folder: HashMap<String, Vec<String>>,
+    /// 手动收起的文件夹 id
+    pub collapsed_folders: Vec<String>,
     /// theme.json 中的主题名:morganite、forest、dawn、nocturne
     pub theme: String,
     /// 配置文件自身的路径,save 只写入该路径;
@@ -54,7 +59,9 @@ impl Default for Config {
             sidebar_width: 240.,
             sidebar_collapsed: false,
             sort: SortMode::LastEdited,
-            pinned_notes: Vec::new(),
+            pinned_top: Vec::new(),
+            pinned_in_folder: HashMap::new(),
+            collapsed_folders: Vec::new(),
             theme: "morganite".into(),
             path: config_path(),
         }

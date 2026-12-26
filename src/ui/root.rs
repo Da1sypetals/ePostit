@@ -1,22 +1,24 @@
 use super::settings::SettingsView;
 use crate::config::{Config, SortMode};
 use crate::keymap::*;
-use crate::store::{Note, Store};
+use crate::store::{Folder, Note, Store};
 use chrono::{DateTime, Local};
 use gpui_kit::base::IndexPath;
+use gpui_kit::base::StyledExt;
 use gpui_kit::base::input::{InputBaseState, InputModeKind, Paste};
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{
     AnyInputState, Editor, EditorState, Input, InputEvent, InputState,
 };
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, Icon, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -32,15 +34,58 @@ const LOCK_SVG: &[u8] = include_bytes!("../../assets/icons/lock.svg");
 const SETTINGS_SVG: &[u8] = include_bytes!("../../assets/icons/settings.svg");
 const PIN_SVG: &[u8] = include_bytes!("../../assets/icons/pin.svg");
 const CORNER_SVG: &[u8] = include_bytes!("../../assets/icons/corner.svg");
+const FOLDER_SVG: &[u8] = include_bytes!("../../assets/icons/folder.svg");
+const FOLDER_OPEN_SVG: &[u8] = include_bytes!("../../assets/icons/folder-open.svg");
+const FOLDER_PLUS_SVG: &[u8] = include_bytes!("../../assets/icons/folder-plus.svg");
+const PLUS_SVG: &[u8] = include_bytes!("../../assets/icons/plus.svg");
+const CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../../assets/icons/chevron-right.svg");
+const CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../../assets/icons/chevron-down.svg");
 const RAIL_WIDTH: f32 = 48.;
 const TOOLTIP_DELAY: Duration = Duration::from_secs(1);
 const PIN_MOTION: Duration = Duration::from_millis(460);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowTarget {
+    Note(String),
+    Folder(String),
+}
+
+#[derive(Clone, Debug)]
+struct DraggedNote {
+    id: String,
+    title: String,
+    folder_id: Option<String>,
+}
+
+struct DragPreview {
+    title: String,
+}
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        div()
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .bg(t.list_active)
+            .border_1()
+            .border_color(t.sidebar_border)
+            .text_sm()
+            .text_color(t.foreground)
+            .child(self.title.clone())
+    }
+}
+
 pub struct RootView {
     list_focus: FocusHandle,
     store: Store,
+    folders: Vec<Folder>,
     notes: Vec<Note>,
+    /// 编辑器当前打开的笔记 id
     current: Option<String>,
+    /// 侧栏当前选中且接收 Enter / Cmd+Backspace 动作的条目
+    selected_row: Option<RowTarget>,
     editor: Entity<EditorState>,
     sort: Entity<SelectState<Vec<SharedString>>>,
     sort_mode: SortMode,
@@ -48,16 +93,21 @@ pub struct RootView {
     pinned: bool,
     // 最近一次钉住或解除的时刻,Pin 按钮动效的进度由它计算
     pin_motion_start: Option<Instant>,
-    // 置顶的笔记 id,最近的在前;置顶条目排在列表最上面
-    pinned_notes: Vec<String>,
-    renaming: Option<String>,
+    // 顶层置顶条目 id(含顶层笔记与文件夹),最近的在前
+    pinned_top: Vec<String>,
+    // 各文件夹内已置顶笔记 id,最近的在前
+    pinned_in_folder: HashMap<String, Vec<String>>,
+    // 用户手动收起的文件夹 id
+    collapsed_folders: HashSet<String>,
+    renaming: Option<RowTarget>,
     rename_input: Option<Entity<InputState>>,
     show_archived: bool,
-    hovered_row: Option<String>,
-    row_bounds: Vec<(Option<String>, Bounds<Pixels>)>,
+    hovered_row: Option<RowTarget>,
+    row_bounds: Vec<(Option<RowTarget>, Bounds<Pixels>)>,
     search_input: Entity<InputState>,
     search_query: String,
     search_matches: HashSet<String>,
+    search_folder_matches: HashSet<String>,
     // 空选区复制/剪切整行写入剪贴板的文本,粘贴时按文本匹配决定整行粘贴
     copied_line: Option<String>,
     settings: Option<Entity<SettingsView>>,
@@ -118,15 +168,19 @@ impl RootView {
         let mut this = Self {
             list_focus: cx.focus_handle(),
             store,
+            folders: Vec::new(),
             notes: Vec::new(),
             current: None,
+            selected_row: None,
             editor,
             sort,
             sort_mode: cx.global::<Config>().sort,
             collapsed: cx.global::<Config>().sidebar_collapsed,
             pinned: false,
             pin_motion_start: None,
-            pinned_notes: Vec::new(),
+            pinned_top: Vec::new(),
+            pinned_in_folder: HashMap::new(),
+            collapsed_folders: HashSet::new(),
             renaming: None,
             rename_input: None,
             show_archived: false,
@@ -135,6 +189,7 @@ impl RootView {
             search_input,
             search_query: String::new(),
             search_matches: HashSet::new(),
+            search_folder_matches: HashSet::new(),
             copied_line: None,
             settings: None,
             dirty: false,
@@ -142,23 +197,12 @@ impl RootView {
             hide_requests: 0,
             _subscriptions: subscriptions,
         };
-        this.notes = this.store.scan();
-        // 恢复上次的置顶顺序,文件已删除或已归档的条目不再参与置顶
-        let saved_pins = cx.global::<Config>().pinned_notes.clone();
-        this.pinned_notes = saved_pins
-            .iter()
-            .filter(|id| {
-                this.notes
-                    .iter()
-                    .any(|n| &n.id == *id && !n.archived)
-            })
-            .cloned()
-            .collect();
-        if this.pinned_notes != saved_pins {
-            this.persist_pinned(cx);
-        }
-        this.sort_notes();
-        let first = this.notes.first().map(|n| n.id.clone());
+        let (folders, notes) = this.store.scan();
+        this.folders = folders;
+        this.notes = notes;
+        this.restore_sidebar_state(cx);
+        this.sort_all();
+        let first = this.first_active_note_id();
         match first {
             Some(id) => this.open_note(&id, window, cx),
             None => this.create_note(window, cx),
@@ -169,6 +213,72 @@ impl RootView {
             focus.focus(window, cx);
         });
         this
+    }
+
+    /// 恢复置顶顺序与折叠状态,清理已删除、已归档或已移走的条目 id
+    fn restore_sidebar_state(&mut self, cx: &mut Context<Self>) {
+        let cfg = cx.global::<Config>().clone();
+        let valid_top = |id: &str| {
+            self.folders.iter().any(|f| f.id == id)
+                || self
+                    .notes
+                    .iter()
+                    .any(|n| n.id == id && n.folder_id.is_none() && !n.archived)
+        };
+        let pinned_top: Vec<String> = cfg
+            .pinned_top
+            .iter()
+            .filter(|id| valid_top(id))
+            .cloned()
+            .collect();
+        let mut pinned_in_folder: HashMap<String, Vec<String>> = HashMap::new();
+        for (folder_id, ids) in &cfg.pinned_in_folder {
+            if !self.folders.iter().any(|f| &f.id == folder_id) {
+                continue;
+            }
+            let filtered: Vec<String> = ids
+                .iter()
+                .filter(|id| {
+                    self.notes.iter().any(|n| {
+                        &n.id == *id
+                            && n.folder_id.as_deref() == Some(folder_id.as_str())
+                            && !n.archived
+                    })
+                })
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                pinned_in_folder.insert(folder_id.clone(), filtered);
+            }
+        }
+        let collapsed_folders: HashSet<String> = cfg
+            .collapsed_folders
+            .iter()
+            .filter(|id| self.folders.iter().any(|f| &f.id == *id))
+            .cloned()
+            .collect();
+        let changed = pinned_top != cfg.pinned_top
+            || pinned_in_folder != cfg.pinned_in_folder
+            || {
+                let saved: HashSet<String> = cfg.collapsed_folders.iter().cloned().collect();
+                collapsed_folders != saved
+            };
+        self.pinned_top = pinned_top;
+        self.pinned_in_folder = pinned_in_folder;
+        self.collapsed_folders = collapsed_folders;
+        if changed {
+            self.persist_sidebar_state(cx);
+        }
+    }
+
+    fn persist_sidebar_state(&self, cx: &mut Context<Self>) {
+        let config = cx.global_mut::<Config>();
+        config.pinned_top = self.pinned_top.clone();
+        config.pinned_in_folder = self.pinned_in_folder.clone();
+        let mut collapsed: Vec<String> = self.collapsed_folders.iter().cloned().collect();
+        collapsed.sort();
+        config.collapsed_folders = collapsed;
+        config.save();
     }
 
     /// 窗口失焦时立即保存当前笔记,窗口正常保持显示
@@ -182,21 +292,171 @@ impl RootView {
         self.notes.iter().find(|n| n.id == id)
     }
 
-    /// 置顶的笔记排在其余笔记前面,置顶之间按钉住的先后排序,最近的在前
-    fn sort_notes(&mut self) {
-        let mode = self.sort_mode;
-        let pinned = self.pinned_notes.clone();
+    fn folder(&self, id: &str) -> Option<&Folder> {
+        self.folders.iter().find(|f| f.id == id)
+    }
+
+    /// 刷新每个文件夹的 modified 时间:取内部笔记最大值,空文件夹回退到创建时间
+    fn refresh_folder_modified(&mut self) {
+        for folder in &mut self.folders {
+            let max_mod = self
+                .notes
+                .iter()
+                .filter(|n| n.folder_id.as_deref() == Some(folder.id.as_str()))
+                .map(|n| n.modified)
+                .max();
+            folder.modified = max_mod.unwrap_or(folder.created);
+        }
+    }
+
+    fn compare_entries(
+        mode: SortMode,
+        pinned: &[String],
+        a: (&str, &str, DateTime<Local>, DateTime<Local>),
+        b: (&str, &str, DateTime<Local>, DateTime<Local>),
+    ) -> Ordering {
         let rank = |id: &str| pinned.iter().position(|p| p == id);
-        self.notes.sort_by(|a, b| match (rank(&a.id), rank(&b.id)) {
+        match (rank(a.0), rank(b.0)) {
             (Some(x), Some(y)) => x.cmp(&y),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => match mode {
+                SortMode::LastEdited => b.3.cmp(&a.3),
+                SortMode::Created => b.2.cmp(&a.2),
+                SortMode::Title => a.1.cmp(b.1),
+            },
+        }
+    }
+
+    /// 重算文件夹 modified 并按当前规则排序全部文件夹与笔记
+    fn sort_all(&mut self) {
+        self.refresh_folder_modified();
+        let mode = self.sort_mode;
+        let pinned_top = self.pinned_top.clone();
+        self.folders.sort_by(|a, b| {
+            Self::compare_entries(
+                mode,
+                &pinned_top,
+                (&a.id, &a.title, a.created, a.modified),
+                (&b.id, &b.title, b.created, b.modified),
+            )
+        });
+        let pinned_in_folder = self.pinned_in_folder.clone();
+        self.notes.sort_by(|a, b| match (&a.folder_id, &b.folder_id) {
+            (None, None) => Self::compare_entries(
+                mode,
+                &pinned_top,
+                (&a.id, &a.title, a.created, a.modified),
+                (&b.id, &b.title, b.created, b.modified),
+            ),
+            (Some(fa), Some(fb)) if fa == fb => {
+                let pins = pinned_in_folder.get(fa).map(Vec::as_slice).unwrap_or(&[]);
+                Self::compare_entries(
+                    mode,
+                    pins,
+                    (&a.id, &a.title, a.created, a.modified),
+                    (&b.id, &b.title, b.created, b.modified),
+                )
+            }
+            _ => match mode {
                 SortMode::LastEdited => b.modified.cmp(&a.modified),
                 SortMode::Created => b.created.cmp(&a.created),
                 SortMode::Title => a.title.cmp(&b.title),
             },
         });
+    }
+
+    /// 返回按顶层规则混排后的未归档顶层笔记与文件夹
+    fn sorted_top_items(&self) -> Vec<RowTarget> {
+        let mut items: Vec<(RowTarget, &str, &str, DateTime<Local>, DateTime<Local>)> = Vec::new();
+        for f in &self.folders {
+            items.push((
+                RowTarget::Folder(f.id.clone()),
+                f.id.as_str(),
+                f.title.as_str(),
+                f.created,
+                f.modified,
+            ));
+        }
+        for n in self
+            .notes
+            .iter()
+            .filter(|n| n.folder_id.is_none() && !n.archived)
+        {
+            items.push((
+                RowTarget::Note(n.id.clone()),
+                n.id.as_str(),
+                n.title.as_str(),
+                n.created,
+                n.modified,
+            ));
+        }
+        let mode = self.sort_mode;
+        let pinned = &self.pinned_top;
+        items.sort_by(|a, b| {
+            Self::compare_entries(
+                mode,
+                pinned,
+                (a.1, a.2, a.3, a.4),
+                (b.1, b.2, b.3, b.4),
+            )
+        });
+        items.into_iter().map(|i| i.0).collect()
+    }
+
+    /// 返回指定文件夹内按置顶优先 + 全局 SortMode 排序后的笔记
+    fn sorted_folder_notes(&self, folder_id: &str) -> Vec<&Note> {
+        let mut items: Vec<&Note> = self
+            .notes
+            .iter()
+            .filter(|n| n.folder_id.as_deref() == Some(folder_id) && !n.archived)
+            .collect();
+        let mode = self.sort_mode;
+        let pins = self
+            .pinned_in_folder
+            .get(folder_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        items.sort_by(|a, b| {
+            Self::compare_entries(
+                mode,
+                pins,
+                (&a.id, &a.title, a.created, a.modified),
+                (&b.id, &b.title, b.created, b.modified),
+            )
+        });
+        items
+    }
+
+    fn first_active_note_id(&self) -> Option<String> {
+        for item in self.sorted_top_items() {
+            match item {
+                RowTarget::Note(id) => return Some(id),
+                RowTarget::Folder(fid) => {
+                    if let Some(n) = self.sorted_folder_notes(&fid).first() {
+                        return Some(n.id.clone());
+                    }
+                }
+            }
+        }
+        self.notes
+            .iter()
+            .find(|n| !n.archived)
+            .map(|n| n.id.clone())
+    }
+
+    fn is_note_pinned(&self, note: &Note) -> bool {
+        match &note.folder_id {
+            None => self.pinned_top.iter().any(|p| p == &note.id),
+            Some(fid) => self
+                .pinned_in_folder
+                .get(fid)
+                .is_some_and(|list| list.iter().any(|p| p == &note.id)),
+        }
+    }
+
+    fn is_folder_pinned(&self, folder_id: &str) -> bool {
+        self.pinned_top.iter().any(|p| p == folder_id)
     }
 
     /// 切换笔记:先保存当前,再载入目标正文;设置面板随之退出,
@@ -205,6 +465,7 @@ impl RootView {
         if self.settings.take().is_some() {
             self.focus_editor(window, cx);
         }
+        self.selected_row = Some(RowTarget::Note(id.to_string()));
         if self.current.as_deref() == Some(id) {
             cx.notify();
             return;
@@ -219,6 +480,7 @@ impl RootView {
         cx.notify();
     }
 
+    /// 在顶层新建一条笔记
     pub fn create_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_some() {
             self.focus_editor(window, cx);
@@ -227,12 +489,52 @@ impl RootView {
         let note = self.store.create();
         let id = note.id.clone();
         self.notes.push(note);
-        self.sort_notes();
+        self.sort_all();
         self.editor.update(cx, |s, cx| s.set_value("", window, cx));
-        self.current = Some(id);
+        self.current = Some(id.clone());
+        self.selected_row = Some(RowTarget::Note(id));
         self.dirty = false;
         self.focus_editor(window, cx);
         cx.notify();
+    }
+
+    /// 在指定文件夹内新建一条笔记并展开该文件夹
+    pub fn create_note_in_folder(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.take().is_some() {
+            self.focus_editor(window, cx);
+        }
+        self.flush_save(cx);
+        let folder = self.folder(folder_id).expect("folder for new note").clone();
+        let note = self.store.create_in_folder(&folder);
+        let id = note.id.clone();
+        self.notes.push(note);
+        if self.collapsed_folders.remove(folder_id) {
+            self.persist_sidebar_state(cx);
+        }
+        self.sort_all();
+        self.refresh_search_matches();
+        self.editor.update(cx, |s, cx| s.set_value("", window, cx));
+        self.current = Some(id.clone());
+        self.selected_row = Some(RowTarget::Note(id));
+        self.dirty = false;
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// 新建一个文件夹并进入改名状态
+    pub fn create_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.store.create_folder("New Folder");
+        let id = folder.id.clone();
+        self.folders.push(folder);
+        self.sort_all();
+        self.refresh_search_matches();
+        self.selected_row = Some(RowTarget::Folder(id.clone()));
+        self.begin_rename_target(RowTarget::Folder(id), window, cx);
     }
 
     /// 把当前正文写回文件并刷新排序
@@ -252,11 +554,11 @@ impl RootView {
             .expect("save note");
         store.save(note, &body);
         self.dirty = false;
-        self.sort_notes();
+        self.sort_all();
         self.refresh_search_matches();
     }
 
-    /// 搜索词变化时重算匹配集合:标题或正文命中即展示
+    /// 搜索词变化时重算匹配集合:标题或正文命中的笔记,以及名称命中的文件夹
     fn on_search_change(&mut self, cx: &mut Context<Self>) {
         self.search_query = self.search_input.read(cx).value().to_string();
         self.refresh_search_matches();
@@ -265,6 +567,7 @@ impl RootView {
 
     fn refresh_search_matches(&mut self) {
         self.search_matches.clear();
+        self.search_folder_matches.clear();
         if self.search_query.is_empty() {
             return;
         }
@@ -276,10 +579,19 @@ impl RootView {
                 self.search_matches.insert(note.id.clone());
             }
         }
+        for folder in &self.folders {
+            if folder.title.to_lowercase().contains(&query) {
+                self.search_folder_matches.insert(folder.id.clone());
+            }
+        }
     }
 
     fn note_matches(&self, id: &str) -> bool {
         self.search_query.is_empty() || self.search_matches.contains(id)
+    }
+
+    fn folder_matches(&self, id: &str) -> bool {
+        self.search_folder_matches.contains(id)
     }
 
     /// set_value 静默写入不发 Change 事件,查询状态需手动同步
@@ -334,7 +646,7 @@ impl RootView {
         self.sort_mode = mode;
         cx.global_mut::<Config>().sort = mode;
         cx.global::<Config>().save();
-        self.sort_notes();
+        self.sort_all();
         cx.notify();
     }
 
@@ -355,23 +667,128 @@ impl RootView {
         cx.notify();
     }
 
-    /// 笔记置顶:钉住后排到列表最上面,解除后回到排序中的原位置
+    /// 笔记置顶:顶层笔记在顶层置顶,文件夹内笔记在该文件夹内部置顶
     fn toggle_note_pin(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(pos) = self.pinned_notes.iter().position(|p| p == id) {
-            self.pinned_notes.remove(pos);
-        } else {
-            self.pinned_notes.insert(0, id.to_string());
+        let Some(folder_id) = self.note(id).map(|n| n.folder_id.clone()) else {
+            return;
+        };
+        match folder_id {
+            None => {
+                if let Some(pos) = self.pinned_top.iter().position(|p| p == id) {
+                    self.pinned_top.remove(pos);
+                } else {
+                    self.pinned_top.insert(0, id.to_string());
+                }
+            }
+            Some(fid) => {
+                let list = self.pinned_in_folder.entry(fid.clone()).or_default();
+                if let Some(pos) = list.iter().position(|p| p == id) {
+                    list.remove(pos);
+                } else {
+                    list.insert(0, id.to_string());
+                }
+                if list.is_empty() {
+                    self.pinned_in_folder.remove(&fid);
+                }
+            }
         }
-        self.sort_notes();
-        self.persist_pinned(cx);
+        self.sort_all();
+        self.persist_sidebar_state(cx);
         cx.notify();
     }
 
-    /// 置顶列表写入配置,重启后按同样的顺序恢复
-    fn persist_pinned(&self, cx: &mut Context<Self>) {
-        let config = cx.global_mut::<Config>();
-        config.pinned_notes = self.pinned_notes.clone();
-        config.save();
+    /// 文件夹整体置顶或解除置顶
+    fn toggle_folder_pin(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.pinned_top.iter().position(|p| p == folder_id) {
+            self.pinned_top.remove(pos);
+        } else {
+            self.pinned_top.insert(0, folder_id.to_string());
+        }
+        self.sort_all();
+        self.persist_sidebar_state(cx);
+        cx.notify();
+    }
+
+    fn toggle_folder_collapsed(&mut self, folder_id: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_folders.remove(folder_id) {
+            self.collapsed_folders.insert(folder_id.to_string());
+        }
+        self.persist_sidebar_state(cx);
+        cx.notify();
+    }
+
+    /// 移动笔记到指定文件夹或顶层(None);已置顶笔记延续置顶到目标层级头部
+    fn move_note_to_folder(
+        &mut self,
+        note_id: &str,
+        target_folder_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((old_folder, archived)) = self
+            .note(note_id)
+            .map(|n| (n.folder_id.clone(), n.archived))
+        else {
+            return;
+        };
+        if archived || old_folder.as_deref() == target_folder_id {
+            return;
+        }
+        if self.current.as_deref() == Some(note_id) && self.dirty {
+            self.flush_save(cx);
+        }
+        let target_folder = target_folder_id.map(|fid| self.folder(fid).expect("target folder").clone());
+
+        let was_pinned = match &old_folder {
+            None => {
+                if let Some(pos) = self.pinned_top.iter().position(|p| p == note_id) {
+                    self.pinned_top.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(fid) => {
+                let removed = if let Some(list) = self.pinned_in_folder.get_mut(fid) {
+                    if let Some(pos) = list.iter().position(|p| p == note_id) {
+                        list.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if self.pinned_in_folder.get(fid).is_some_and(Vec::is_empty) {
+                    self.pinned_in_folder.remove(fid);
+                }
+                removed
+            }
+        };
+
+        let store = &self.store;
+        let note = self
+            .notes
+            .iter_mut()
+            .find(|n| n.id == note_id)
+            .expect("note to move");
+        store.move_note(note, target_folder.as_ref());
+
+        if was_pinned {
+            match target_folder_id {
+                None => self.pinned_top.insert(0, note_id.to_string()),
+                Some(fid) => {
+                    self.pinned_in_folder
+                        .entry(fid.to_string())
+                        .or_default()
+                        .insert(0, note_id.to_string());
+                }
+            }
+        }
+
+        self.sort_all();
+        self.refresh_search_matches();
+        self.persist_sidebar_state(cx);
+        cx.notify();
     }
 
     /// Pin 按钮动效的进度,取值 0..=1,1 表示静止
@@ -413,29 +830,69 @@ impl RootView {
     }
 
     fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .selected_row
+            .clone()
+            .or_else(|| self.current.clone().map(RowTarget::Note));
+        let Some(target) = target else {
+            return;
+        };
+        self.begin_rename_target(target, window, cx);
+    }
+
+    fn begin_rename_target(
+        &mut self,
+        target: RowTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // 改名输入框仍在 NoteList 上下文里,提交时的 Enter 会再次命中
         // enter -> RenameNote 绑定,已在改名中时忽略
         if self.renaming.is_some() {
             return;
         }
-        let Some(id) = self.current.clone() else {
-            return;
+        let title = match &target {
+            RowTarget::Note(id) => {
+                let Some(note) = self.note(id) else {
+                    return;
+                };
+                if note.archived {
+                    return;
+                }
+                note.title.clone()
+            }
+            RowTarget::Folder(id) => {
+                let Some(folder) = self.folder(id) else {
+                    return;
+                };
+                folder.title.clone()
+            }
         };
-        if self.note(&id).is_some_and(|n| n.archived) {
-            return;
-        }
-        let title = self.note(&id).expect("rename note").title.clone();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         input.update(cx, |s, cx| s.select_all(window, cx));
         let focus = input.read(cx).focus_handle(cx).clone();
-        window.defer(cx, move |window, cx| focus.focus(window, cx));
-        cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+        let target_check = target.clone();
+        let view = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let still_active = view
+                .upgrade()
+                .is_some_and(|v| v.read(cx).renaming.as_ref() == Some(&target_check));
+            if still_active {
+                focus.focus(window, cx);
+            }
+        });
+        let input_entity = input.clone();
+        cx.subscribe_in(&input, window, move |this, _, ev, window, cx| {
+            let still_same = this
+                .rename_input
+                .as_ref()
+                .is_some_and(|cur| cur.entity_id() == input_entity.entity_id());
+            if still_same && matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 this.commit_rename(window, cx);
             }
         })
         .detach();
-        self.renaming = Some(id);
+        self.renaming = Some(target);
         self.rename_input = Some(input);
         cx.notify();
     }
@@ -452,7 +909,7 @@ impl RootView {
     }
 
     fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.renaming.take() else {
+        let Some(target) = self.renaming.take() else {
             return;
         };
         let title = self
@@ -462,22 +919,40 @@ impl RootView {
             .unwrap_or_default();
         if !title.is_empty() {
             let store = &self.store;
-            let note = self
-                .notes
-                .iter_mut()
-                .find(|n| n.id == id)
-                .expect("commit rename");
-            store.rename(note, &title);
+            match target {
+                RowTarget::Note(id) => {
+                    let note = self
+                        .notes
+                        .iter_mut()
+                        .find(|n| n.id == id)
+                        .expect("commit note rename");
+                    store.rename(note, &title);
+                }
+                RowTarget::Folder(id) => {
+                    let folder = self
+                        .folders
+                        .iter_mut()
+                        .find(|f| f.id == id)
+                        .expect("commit folder rename");
+                    store.rename_folder(folder, &title);
+                }
+            }
         }
         self.rename_input = None;
-        self.sort_notes();
+        self.sort_all();
         self.refresh_search_matches();
         self.list_focus.focus(window, cx);
         cx.notify();
     }
 
-    /// 归档切换只改写 front matter;当前笔记被归档后编辑器锁定
+    /// 归档切换只改写 front matter;文件夹内笔记归档时同步移到顶层并取消置顶
     fn toggle_archive(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(old_folder) = self.note(id).map(|n| n.folder_id.clone()) else {
+            return;
+        };
+        if self.current.as_deref() == Some(id) && self.dirty {
+            self.flush_save(cx);
+        }
         let store = &self.store;
         let note = self
             .notes
@@ -486,11 +961,184 @@ impl RootView {
             .expect("archive note");
         let archived = !note.archived;
         store.set_archived(note, archived);
-        // 归档条目进入归档区,不再参与置顶
         if archived {
-            self.pinned_notes.retain(|p| p != id);
-            self.sort_notes();
-            self.persist_pinned(cx);
+            self.pinned_top.retain(|p| p != id);
+            if let Some(fid) = old_folder {
+                if let Some(list) = self.pinned_in_folder.get_mut(&fid) {
+                    list.retain(|p| p != id);
+                    if list.is_empty() {
+                        self.pinned_in_folder.remove(&fid);
+                    }
+                }
+            }
+            self.persist_sidebar_state(cx);
+        }
+        self.sort_all();
+        self.refresh_search_matches();
+        cx.notify();
+    }
+
+    fn request_delete_target(
+        &mut self,
+        target: RowTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            RowTarget::Note(id) => self.request_delete(&id, window, cx),
+            RowTarget::Folder(id) => self.request_delete_folder(&id, window, cx),
+        }
+    }
+
+    /// 空文件夹直接删除;非空文件夹弹窗选择释放笔记到顶层或连同笔记全部移入回收站
+    fn request_delete_folder(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = self.folder(folder_id).expect("delete folder");
+        let count = self
+            .notes
+            .iter()
+            .filter(|n| n.folder_id.as_deref() == Some(folder_id))
+            .count();
+        if count == 0 {
+            self.delete_folder(folder_id, false, window, cx);
+            return;
+        }
+        let title = folder.title.clone();
+        let fid = folder_id.to_string();
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view_cancel = view.clone();
+            let view_keep = view.clone();
+            let view_all = view.clone();
+            let fid_keep = fid.clone();
+            let fid_all = fid.clone();
+            let note_word = if count == 1 { "note" } else { "notes" };
+            dialog
+                .title("Delete folder?")
+                .child(div().text_sm().child(format!(
+                    "\"{title}\" contains {count} {note_word}. Choose what to do with them."
+                )))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-delete-folder")
+                                .label("Cancel")
+                                .on_click(move |_, window, cx| {
+                                    let _ = &view_cancel;
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("dissolve-folder")
+                                .label("Move notes to top level")
+                                .on_click(move |_, window, cx| {
+                                    view_keep.update(cx, |this, cx| {
+                                        this.delete_folder(&fid_keep, false, window, cx);
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("delete-folder-all")
+                                .label("Delete all")
+                                .danger()
+                                .on_click(move |_, window, cx| {
+                                    view_all.update(cx, |this, cx| {
+                                        this.delete_folder(&fid_all, true, window, cx);
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn delete_folder(
+        &mut self,
+        folder_id: &str,
+        delete_notes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = self.folder(folder_id).cloned() else {
+            return;
+        };
+        let member_ids: Vec<String> = self
+            .notes
+            .iter()
+            .filter(|n| n.folder_id.as_deref() == Some(folder_id))
+            .map(|n| n.id.clone())
+            .collect();
+        let current_in_folder = self
+            .current
+            .as_deref()
+            .is_some_and(|cid| member_ids.iter().any(|mid| mid == cid));
+        if current_in_folder {
+            if delete_notes {
+                self.dirty = false;
+            } else {
+                self.flush_save(cx);
+            }
+        }
+        let folder_pins = self.pinned_in_folder.remove(folder_id).unwrap_or_default();
+        if delete_notes {
+            for id in &member_ids {
+                if let Some(note) = self.note(id) {
+                    self.store.trash(note);
+                }
+            }
+            self.notes
+                .retain(|n| n.folder_id.as_deref() != Some(folder_id));
+        } else {
+            for id in &member_ids {
+                let store = &self.store;
+                let note = self
+                    .notes
+                    .iter_mut()
+                    .find(|n| &n.id == id)
+                    .expect("release note");
+                store.move_note(note, None);
+            }
+            // 原文件夹内已置顶的笔记按原有顺序移入顶层置顶头部
+            for id in folder_pins.into_iter().rev() {
+                if member_ids.iter().any(|mid| mid == &id) {
+                    self.pinned_top.insert(0, id);
+                }
+            }
+        }
+        self.store.trash_folder_shell(&folder);
+        self.folders.retain(|f| f.id != folder_id);
+        self.pinned_top.retain(|p| p != folder_id);
+        self.collapsed_folders.remove(folder_id);
+        if matches!(&self.renaming, Some(RowTarget::Folder(id)) if id == folder_id)
+            || (delete_notes
+                && matches!(&self.renaming, Some(RowTarget::Note(id)) if member_ids.contains(id)))
+        {
+            self.renaming = None;
+            self.rename_input = None;
+        }
+        if matches!(&self.selected_row, Some(RowTarget::Folder(id)) if id == folder_id)
+            || (delete_notes
+                && matches!(&self.selected_row, Some(RowTarget::Note(id)) if member_ids.contains(id)))
+        {
+            self.selected_row = None;
+        }
+        self.sort_all();
+        self.refresh_search_matches();
+        self.persist_sidebar_state(cx);
+        if delete_notes && current_in_folder {
+            self.current = None;
+            match self.first_active_note_id() {
+                Some(id) => self.open_note(&id, window, cx),
+                None => self.create_note(window, cx),
+            }
         }
         cx.notify();
     }
@@ -525,23 +1173,38 @@ impl RootView {
         let note = self.note(id).expect("delete note").clone();
         self.store.trash(&note);
         self.notes.retain(|n| n.id != id);
-        if self.pinned_notes.iter().any(|p| p == id) {
-            self.pinned_notes.retain(|p| p != id);
-            self.persist_pinned(cx);
+        let mut pin_changed = false;
+        if self.pinned_top.iter().any(|p| p == id) {
+            self.pinned_top.retain(|p| p != id);
+            pin_changed = true;
         }
-        if self.renaming.as_deref() == Some(id) {
+        if let Some(fid) = &note.folder_id {
+            if let Some(list) = self.pinned_in_folder.get_mut(fid) {
+                if list.iter().any(|p| p == id) {
+                    list.retain(|p| p != id);
+                    pin_changed = true;
+                }
+                if list.is_empty() {
+                    self.pinned_in_folder.remove(fid);
+                }
+            }
+        }
+        if pin_changed {
+            self.persist_sidebar_state(cx);
+        }
+        if matches!(&self.renaming, Some(RowTarget::Note(rid)) if rid == id) {
             self.renaming = None;
             self.rename_input = None;
         }
+        if matches!(&self.selected_row, Some(RowTarget::Note(sid)) if sid == id) {
+            self.selected_row = None;
+        }
+        self.sort_all();
+        self.refresh_search_matches();
         if self.current.as_deref() == Some(id) {
             self.current = None;
-            let next = self
-                .notes
-                .iter()
-                .find(|n| !n.archived)
-                .map(|n| n.id.clone());
-            match next {
-                Some(id) => self.open_note(&id, window, cx),
+            match self.first_active_note_id() {
+                Some(next_id) => self.open_note(&next_id, window, cx),
                 None => self.create_note(window, cx),
             }
         }
@@ -557,7 +1220,7 @@ impl RootView {
     /// 每帧按 prepaint 拿到的子元素位置重算鼠标下的条目
     fn reconcile_hovered_row(
         &mut self,
-        row_ids: &[Option<String>],
+        row_ids: &[Option<RowTarget>],
         bounds: &[Bounds<Pixels>],
         window: &Window,
         cx: &mut Context<Self>,
@@ -707,9 +1370,9 @@ impl RootView {
     }
 
     /// 条目上的置顶按钮:置顶时取强调色,提示文字切换为 Unpin
-    fn note_pin_button(&self, ix: usize, note_id: &str, cx: &Context<Self>) -> Stateful<Div> {
+    fn note_pin_button(&self, ix: usize, note: &Note, cx: &Context<Self>) -> Stateful<Div> {
         let t = cx.theme();
-        let pinned = self.pinned_notes.iter().any(|p| p == note_id);
+        let pinned = self.is_note_pinned(note);
         let icon = Icon::default()
             .data(PIN_SVG)
             .size_3p5()
@@ -718,12 +1381,33 @@ impl RootView {
             } else {
                 t.foreground
             });
-        let note_id = note_id.to_string();
+        let note_id = note.id.clone();
         self.row_button_with(
             ("pin", ix),
             icon,
             if pinned { "Unpin" } else { "Pin" },
             move |this, _, cx| this.toggle_note_pin(&note_id, cx),
+            cx,
+        )
+    }
+
+    fn folder_pin_button(&self, ix: usize, folder_id: &str, cx: &Context<Self>) -> Stateful<Div> {
+        let t = cx.theme();
+        let pinned = self.is_folder_pinned(folder_id);
+        let icon = Icon::default()
+            .data(PIN_SVG)
+            .size_3p5()
+            .text_color(if pinned {
+                t.accent_foreground
+            } else {
+                t.foreground
+            });
+        let fid = folder_id.to_string();
+        self.row_button_with(
+            ("folder-pin", ix),
+            icon,
+            if pinned { "Unpin" } else { "Pin" },
+            move |this, _, cx| this.toggle_folder_pin(&fid, cx),
             cx,
         )
     }
@@ -774,6 +1458,219 @@ impl RootView {
         }
     }
 
+    fn render_folder_row(
+        &self,
+        ix: usize,
+        folder: &Folder,
+        expanded: bool,
+        contains_current: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + 'static {
+        let t = cx.theme();
+        let id = folder.id.clone();
+        let pinned = self.is_folder_pinned(&id);
+        let hovered = matches!(&self.hovered_row, Some(RowTarget::Folder(h)) if h == &id);
+        let selected = matches!(&self.selected_row, Some(RowTarget::Folder(s)) if s == &id);
+        let renaming = matches!(&self.renaming, Some(RowTarget::Folder(r)) if r == &id);
+        let rename_input = self.rename_input.clone();
+        let highlight_bg = t.accent.opacity(0.25);
+
+        let click_id = id.clone();
+        let hover_id = id.clone();
+        let chevron_id = id.clone();
+        let new_note_id = id.clone();
+        let delete_id = id.clone();
+        let drop_id = id.clone();
+        let drag_check_id = id.clone();
+
+        let menu_view = cx.entity().downgrade();
+        let menu_id = id.clone();
+
+        let row = h_flex()
+            .id(("folder", ix))
+            .relative()
+            .px_3()
+            .w_full()
+            .h(px(40.))
+            .flex_shrink_0()
+            .gap_1p5()
+            .items_center()
+            .cursor_pointer()
+            .when(selected, |this| this.bg(t.list_active))
+            .when(!selected && !expanded && contains_current, |this| {
+                this.bg(t.list_active.opacity(0.45))
+            })
+            .when(!selected, |this| this.hover(|s| s.bg(t.list_hover)))
+            .drag_over::<DraggedNote>(move |style, drag, _, _| {
+                if drag.folder_id.as_deref() != Some(drag_check_id.as_str()) {
+                    style.bg(highlight_bg)
+                } else {
+                    style
+                }
+            })
+            .on_drop::<DraggedNote>(cx.listener(move |this, drag: &DraggedNote, _, cx| {
+                this.move_note_to_folder(&drag.id, Some(&drop_id), cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.selected_row = Some(RowTarget::Folder(click_id.clone()));
+                    if event.click_count == 2 {
+                        // 复原双击第一下触发的折叠切换,再进入改名
+                        this.toggle_folder_collapsed(&click_id, cx);
+                        this.begin_rename_target(RowTarget::Folder(click_id.clone()), window, cx);
+                    } else if event.click_count == 1 {
+                        this.toggle_folder_collapsed(&click_id, cx);
+                        this.list_focus.focus(window, cx);
+                    }
+                }),
+            )
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let target = RowTarget::Folder(hover_id.clone());
+                let was = this.hovered_row.as_ref() == Some(&target);
+                if *hovered != was {
+                    this.hovered_row = hovered.then_some(target);
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .id(("folder-chevron", ix))
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.selected_row = Some(RowTarget::Folder(chevron_id.clone()));
+                            this.toggle_folder_collapsed(&chevron_id, cx);
+                            this.list_focus.focus(window, cx);
+                        }),
+                    )
+                    .child(
+                        Icon::default()
+                            .data(if expanded {
+                                CHEVRON_DOWN_SVG
+                            } else {
+                                CHEVRON_RIGHT_SVG
+                            })
+                            .size_3p5()
+                            .text_color(t.muted_foreground),
+                    ),
+            )
+            .child(
+                Icon::default()
+                    .data(if expanded {
+                        FOLDER_OPEN_SVG
+                    } else {
+                        FOLDER_SVG
+                    })
+                    .size_4()
+                    .flex_shrink_0()
+                    .text_color(t.foreground),
+            )
+            .map(|this| {
+                if renaming {
+                    let input = rename_input.unwrap();
+                    this.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .child(Input::new(&input).w_full()),
+                    )
+                } else {
+                    this.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .font_medium()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(folder.title.clone()),
+                    )
+                    .when(hovered, |this| {
+                        this.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_0p5()
+                                .items_center()
+                                .child(self.row_button(
+                                    ("folder-new-note", ix),
+                                    PLUS_SVG,
+                                    "New note in folder",
+                                    move |this, window, cx| {
+                                        this.create_note_in_folder(&new_note_id, window, cx);
+                                    },
+                                    cx,
+                                ))
+                                .child(self.folder_pin_button(ix, &id, cx))
+                                .child(self.row_button(
+                                    ("folder-delete", ix),
+                                    DELETE_SVG,
+                                    "Delete folder",
+                                    move |this, window, cx| {
+                                        this.request_delete_folder(&delete_id, window, cx);
+                                    },
+                                    cx,
+                                )),
+                        )
+                    })
+                }
+            })
+            .when(pinned, |this| {
+                this.child(
+                    div().absolute().top_0().left_0().child(
+                        Icon::default()
+                            .data(CORNER_SVG)
+                            .with_size(px(18.))
+                            .text_color(t.foreground.opacity(0.18)),
+                    ),
+                )
+            });
+
+        row.context_menu(move |menu, _, cx| {
+            let v1 = menu_view.clone();
+            let v2 = menu_view.clone();
+            let v3 = menu_view.clone();
+            let v4 = menu_view.clone();
+            let fid1 = menu_id.clone();
+            let fid2 = menu_id.clone();
+            let fid3 = menu_id.clone();
+            let fid4 = menu_id.clone();
+            let is_pinned = menu_view
+                .upgrade()
+                .is_some_and(|v| v.read(cx).is_folder_pinned(&menu_id));
+            menu.item(PopupMenuItem::new("New note in folder").on_click(move |_, window, cx| {
+                v1.update(cx, |this, cx| this.create_note_in_folder(&fid1, window, cx))
+                    .ok();
+            }))
+            .item(
+                PopupMenuItem::new(if is_pinned { "Unpin" } else { "Pin" }).on_click(
+                    move |_, _, cx| {
+                        v2.update(cx, |this, cx| this.toggle_folder_pin(&fid2, cx))
+                            .ok();
+                    },
+                ),
+            )
+            .item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                v3.update(cx, |this, cx| {
+                    this.selected_row = Some(RowTarget::Folder(fid3.clone()));
+                    this.begin_rename_target(RowTarget::Folder(fid3.clone()), window, cx);
+                })
+                .ok();
+            }))
+            .separator()
+            .item(PopupMenuItem::new("Delete").on_click(move |_, window, cx| {
+                v4.update(cx, |this, cx| this.request_delete_folder(&fid4, window, cx))
+                    .ok();
+            }))
+        })
+    }
+
     fn render_note_row(
         &self,
         ix: usize,
@@ -783,15 +1680,32 @@ impl RootView {
         let t = cx.theme();
         let id = note.id.clone();
         let archived = note.archived;
-        let pinned = self.pinned_notes.iter().any(|p| p == &note.id);
-        let hovered = self.hovered_row.as_deref() == Some(note.id.as_str());
-        let selected = self.current.as_deref() == Some(note.id.as_str());
-        let renaming = self.renaming.as_deref() == Some(note.id.as_str());
+        let in_folder = note.folder_id.is_some();
+        let pinned = self.is_note_pinned(note);
+        let hovered = matches!(&self.hovered_row, Some(RowTarget::Note(h)) if h == &id);
+        let selected = self.current.as_deref() == Some(id.as_str())
+            && !matches!(&self.selected_row, Some(RowTarget::Folder(_)));
+        let renaming = matches!(&self.renaming, Some(RowTarget::Note(r)) if r == &id);
         let rename_input = self.rename_input.clone();
         let hover_id = id.clone();
         let archive_id = id.clone();
         let delete_id = id.clone();
-        h_flex()
+        let drag_note = DraggedNote {
+            id: id.clone(),
+            title: note.title.clone(),
+            folder_id: note.folder_id.clone(),
+        };
+        let highlight_bg = t.accent.opacity(0.18);
+        let menu_view = cx.entity().downgrade();
+        let menu_id = id.clone();
+        let folders_for_menu: Vec<(String, String)> = self
+            .folders
+            .iter()
+            .filter(|f| note.folder_id.as_deref() != Some(f.id.as_str()))
+            .map(|f| (f.id.clone(), f.title.clone()))
+            .collect();
+
+        let row = h_flex()
             .id(("note", ix))
             .relative()
             .px_4()
@@ -802,11 +1716,33 @@ impl RootView {
             .cursor_pointer()
             .when(selected, |this| this.bg(t.list_active))
             .when(!selected, |this| this.hover(|s| s.bg(t.list_hover)))
+            .when(!archived && !renaming, |this| {
+                this.on_drag(drag_note, |drag, _, _, cx| {
+                    cx.new(|_| DragPreview {
+                        title: drag.title.clone(),
+                    })
+                })
+            })
+            .when(!archived && !in_folder, |this| {
+                this.drag_over::<DraggedNote>(move |style, drag, _, _| {
+                    if drag.folder_id.is_some() {
+                        style.bg(highlight_bg)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop::<DraggedNote>(cx.listener(|this, drag: &DraggedNote, _, cx| {
+                    if drag.folder_id.is_some() {
+                        this.move_note_to_folder(&drag.id, None, cx);
+                    }
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     if event.click_count >= 2 {
-                        this.begin_rename(window, cx);
+                        this.selected_row = Some(RowTarget::Note(id.clone()));
+                        this.begin_rename_target(RowTarget::Note(id.clone()), window, cx);
                     } else {
                         this.open_note(&id, window, cx);
                         this.list_focus.focus(window, cx);
@@ -814,9 +1750,10 @@ impl RootView {
                 }),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let was = this.hovered_row.as_deref() == Some(hover_id.as_str());
+                let target = RowTarget::Note(hover_id.clone());
+                let was = this.hovered_row.as_ref() == Some(&target);
                 if *hovered != was {
-                    this.hovered_row = hovered.then(|| hover_id.clone());
+                    this.hovered_row = hovered.then_some(target);
                     cx.notify();
                 }
             }))
@@ -879,7 +1816,7 @@ impl RootView {
                                         cx,
                                     )
                                 } else {
-                                    self.note_pin_button(ix, &note.id, cx)
+                                    self.note_pin_button(ix, note, cx)
                                 }),
                         )
                     })
@@ -895,7 +1832,78 @@ impl RootView {
                             .text_color(t.foreground.opacity(0.18)),
                     ),
                 )
-            })
+            });
+
+        row.context_menu(move |mut menu, _, _| {
+            if archived {
+                let v1 = menu_view.clone();
+                let v2 = menu_view.clone();
+                let id1 = menu_id.clone();
+                let id2 = menu_id.clone();
+                return menu
+                    .item(PopupMenuItem::new("Unarchive").on_click(move |_, _, cx| {
+                        v1.update(cx, |this, cx| this.toggle_archive(&id1, cx)).ok();
+                    }))
+                    .item(PopupMenuItem::new("Delete").on_click(move |_, window, cx| {
+                        v2.update(cx, |this, cx| this.request_delete(&id2, window, cx))
+                            .ok();
+                    }));
+            }
+            let v_pin = menu_view.clone();
+            let id_pin = menu_id.clone();
+            menu = menu.item(
+                PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" }).on_click(
+                    move |_, _, cx| {
+                        v_pin
+                            .update(cx, |this, cx| this.toggle_note_pin(&id_pin, cx))
+                            .ok();
+                    },
+                ),
+            );
+            if in_folder {
+                let v_top = menu_view.clone();
+                let id_top = menu_id.clone();
+                menu = menu.item(PopupMenuItem::new("Move to top level").on_click(
+                    move |_, _, cx| {
+                        v_top
+                            .update(cx, |this, cx| {
+                                this.move_note_to_folder(&id_top, None, cx)
+                            })
+                            .ok();
+                    },
+                ));
+            }
+            for (fid, ftitle) in &folders_for_menu {
+                let v_mv = menu_view.clone();
+                let id_mv = menu_id.clone();
+                let target_fid = fid.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Move to \"{ftitle}\"")).on_click(
+                        move |_, _, cx| {
+                            v_mv.update(cx, |this, cx| {
+                                this.move_note_to_folder(&id_mv, Some(&target_fid), cx)
+                            })
+                            .ok();
+                        },
+                    ),
+                );
+            }
+            let v_arch = menu_view.clone();
+            let id_arch = menu_id.clone();
+            let v_del = menu_view.clone();
+            let id_del = menu_id.clone();
+            menu.separator()
+                .item(PopupMenuItem::new("Archive").on_click(move |_, _, cx| {
+                    v_arch
+                        .update(cx, |this, cx| this.toggle_archive(&id_arch, cx))
+                        .ok();
+                }))
+                .item(PopupMenuItem::new("Delete").on_click(move |_, window, cx| {
+                    v_del
+                        .update(cx, |this, cx| this.request_delete(&id_del, window, cx))
+                        .ok();
+                }))
+        })
     }
 }
 
@@ -987,22 +1995,154 @@ impl Render for RootView {
             BREADCRUMBS_LEFT_SVG
         };
 
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(self.notes.len() + 2);
-        let mut row_ids: Vec<Option<String>> = Vec::with_capacity(self.notes.len() + 2);
-        for (ix, note) in self
-            .notes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| !n.archived && self.note_matches(&n.id))
-        {
-            row_ids.push(Some(note.id.clone()));
-            rows.push(self.render_note_row(ix, note, &*cx).into_any_element());
+        let searching = !self.search_query.is_empty();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(self.notes.len() + self.folders.len() + 2);
+        let mut row_ids: Vec<Option<RowTarget>> =
+            Vec::with_capacity(self.notes.len() + self.folders.len() + 2);
+        let mut note_ix = 0usize;
+        let mut folder_ix = 0usize;
+        let top_items = self.sorted_top_items();
+        for item in top_items {
+            match item {
+                RowTarget::Note(id) => {
+                    if !self.note_matches(&id) {
+                        continue;
+                    }
+                    let note = self.note(&id).expect("top note");
+                    row_ids.push(Some(RowTarget::Note(id.clone())));
+                    rows.push(self.render_note_row(note_ix, note, &*cx).into_any_element());
+                    note_ix += 1;
+                }
+                RowTarget::Folder(fid) => {
+                    let folder = self.folder(&fid).expect("folder");
+                    let all_children = self.sorted_folder_notes(&fid);
+                    let folder_hit = self.folder_matches(&fid);
+                    let visible_children: Vec<&Note> = if !searching || folder_hit {
+                        all_children
+                    } else {
+                        all_children
+                            .into_iter()
+                            .filter(|n| self.note_matches(&n.id))
+                            .collect()
+                    };
+                    if searching && !folder_hit && visible_children.is_empty() {
+                        continue;
+                    }
+                    // 搜索命中时临时展开,不改写持久化的 collapsed_folders
+                    let expanded = if searching {
+                        true
+                    } else {
+                        !self.collapsed_folders.contains(&fid)
+                    };
+                    let contains_current = self.current.as_deref().is_some_and(|cid| {
+                        self.notes.iter().any(|n| {
+                            n.id == cid && n.folder_id.as_deref() == Some(fid.as_str())
+                        })
+                    });
+                    row_ids.push(Some(RowTarget::Folder(fid.clone())));
+                    rows.push(
+                        self.render_folder_row(folder_ix, folder, expanded, contains_current, &*cx)
+                            .into_any_element(),
+                    );
+                    folder_ix += 1;
+                    if expanded {
+                        if visible_children.is_empty() {
+                            let drop_empty_fid = fid.clone();
+                            let drag_check_fid = fid.clone();
+                            let highlight_bg = t.accent.opacity(0.2);
+                            row_ids.push(None);
+                            rows.push(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(34.))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .drag_over::<DraggedNote>(move |style, drag, _, _| {
+                                        if drag.folder_id.as_deref()
+                                            != Some(drag_check_fid.as_str())
+                                        {
+                                            style.bg(highlight_bg)
+                                        } else {
+                                            style
+                                        }
+                                    })
+                                    .on_drop::<DraggedNote>(cx.listener(
+                                        move |this, drag: &DraggedNote, _, cx| {
+                                            this.move_note_to_folder(
+                                                &drag.id,
+                                                Some(&drop_empty_fid),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(3.))
+                                            .h_full()
+                                            .ml(px(14.))
+                                            .flex_shrink_0()
+                                            .bg(t.sidebar_border),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_3()
+                                            .text_xs()
+                                            .text_color(t.muted_foreground)
+                                            .child("Empty folder"),
+                                    )
+                                    .into_any_element(),
+                            );
+                        } else {
+                            for note in visible_children {
+                                let drop_child_fid = fid.clone();
+                                row_ids.push(Some(RowTarget::Note(note.id.clone())));
+                                rows.push(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(54.))
+                                        .flex_shrink_0()
+                                        .on_drop::<DraggedNote>(cx.listener(
+                                            move |this, drag: &DraggedNote, _, cx| {
+                                                this.move_note_to_folder(
+                                                    &drag.id,
+                                                    Some(&drop_child_fid),
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .w(px(14.))
+                                                .h_full()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .justify_end()
+                                                .child(
+                                                    div()
+                                                        .w(px(2.))
+                                                        .h_full()
+                                                        .bg(t.sidebar_border),
+                                                ),
+                                        )
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                self.render_note_row(note_ix, note, &*cx)
+                                                    .into_any_element(),
+                                            ),
+                                        )
+                                        .into_any_element(),
+                                );
+                                note_ix += 1;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let archived: Vec<_> = self
+        let archived: Vec<&Note> = self
             .notes
             .iter()
-            .enumerate()
-            .filter(|(_, n)| n.archived && self.note_matches(&n.id))
+            .filter(|n| n.archived && self.note_matches(&n.id))
             .collect();
         if !archived.is_empty() {
             // 展开后此行保留,归档条目列在它下面
@@ -1035,8 +2175,8 @@ impl Render for RootView {
             );
             if self.show_archived {
                 // 深色竖条放进每行的包装里,行成为列表的直接子元素
-                for (ix, note) in archived {
-                    row_ids.push(Some(note.id.clone()));
+                for note in archived {
+                    row_ids.push(Some(RowTarget::Note(note.id.clone())));
                     rows.push(
                         h_flex()
                             .w_full()
@@ -1047,10 +2187,11 @@ impl Render for RootView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(self.render_note_row(ix, note, &*cx).into_any_element()),
+                                    .child(self.render_note_row(note_ix, note, &*cx).into_any_element()),
                             )
                             .into_any_element(),
                     );
+                    note_ix += 1;
                 }
             }
         }
@@ -1118,6 +2259,13 @@ impl Render for RootView {
                                             cx,
                                         ))
                                         .child(self.icon_button(
+                                            "new-folder",
+                                            FOLDER_PLUS_SVG,
+                                            "New folder",
+                                            |this, window, cx| this.create_folder(window, cx),
+                                            cx,
+                                        ))
+                                        .child(self.icon_button(
                                             "settings",
                                             SETTINGS_SVG,
                                             "Settings",
@@ -1176,6 +2324,13 @@ impl Render for RootView {
                                         })
                                         .ok();
                                 })
+                                .on_drop::<DraggedNote>(cx.listener(
+                                    |this, drag: &DraggedNote, _, cx| {
+                                        if drag.folder_id.is_some() {
+                                            this.move_note_to_folder(&drag.id, None, cx);
+                                        }
+                                    },
+                                ))
                                 .id("rows")
                                 .flex_1()
                                 .overflow_y_scrollbar()
@@ -1276,8 +2431,12 @@ impl Render for RootView {
                 cx.listener(|this, _: &RenameNote, window, cx| this.begin_rename(window, cx)),
             )
             .on_action(cx.listener(|this, _: &DeleteNote, window, cx| {
-                if let Some(id) = this.current.clone() {
-                    this.request_delete(&id, window, cx);
+                let target = this
+                    .selected_row
+                    .clone()
+                    .or_else(|| this.current.clone().map(RowTarget::Note));
+                if let Some(target) = target {
+                    this.request_delete_target(target, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SmartCut, window, cx| {
@@ -1464,7 +2623,7 @@ fn paste_line_above<M: InputModeKind>(
 
 #[cfg(test)]
 mod tests {
-    use super::{PIN_MOTION, RootView, pin_pose};
+    use super::{PIN_MOTION, RootView, RowTarget, pin_pose};
     use crate::config::{Config, SortMode};
     use crate::keymap::{
         DeleteLine, DeleteNote, DuplicateLine, MoveLineDown, MoveLineUp, NewNote, RenameNote,
@@ -1780,11 +2939,11 @@ mod tests {
         cx.update(|_, cx| {
             view.update(cx, |this, cx| this.toggle_note_pin(&id, cx));
         });
-        cx.update(|_, cx| assert_eq!(view.read(cx).pinned_notes, [id.clone()]));
+        cx.update(|_, cx| assert_eq!(view.read(cx).pinned_top, [id.clone()]));
         cx.update(|_, cx| {
             view.update(cx, |this, cx| this.toggle_archive(&id, cx));
         });
-        cx.update(|_, cx| assert!(view.read(cx).pinned_notes.is_empty()));
+        cx.update(|_, cx| assert!(view.read(cx).pinned_top.is_empty()));
     }
 
     #[test]
@@ -1800,7 +2959,7 @@ mod tests {
         cx.update(|window, cx| {
             view.update(cx, |this, cx| this.delete_note(&id, window, cx));
         });
-        cx.update(|_, cx| assert!(view.read(cx).pinned_notes.is_empty()));
+        cx.update(|_, cx| assert!(view.read(cx).pinned_top.is_empty()));
     }
 
     #[test]
@@ -1813,7 +2972,7 @@ mod tests {
             view.update(cx, |this, cx| this.toggle_note_pin(&id, cx));
         });
         let saved = Config::load_from(&dir.join("config.toml"));
-        assert_eq!(saved.pinned_notes, [id]);
+        assert_eq!(saved.pinned_top, [id]);
     }
 
     #[test]
@@ -1828,7 +2987,7 @@ mod tests {
             notes_dir: dir.clone(),
             path: dir.join("config.toml"),
             // 先钉 a 后钉 b,a 在前;不存在的 id 应在启动时丢弃
-            pinned_notes: vec![a.id.clone(), b.id.clone(), "missing".into()],
+            pinned_top: vec![a.id.clone(), b.id.clone(), "missing".into()],
             ..Default::default()
         };
         config.save();
@@ -1836,13 +2995,13 @@ mod tests {
         let (view, cx) = harness_with(cx, &dir, Config::load_from(&config.path));
         cx.update(|_, cx| {
             let this = view.read(cx);
-            assert_eq!(this.pinned_notes, [a.id.clone(), b.id.clone()]);
+            assert_eq!(this.pinned_top, [a.id.clone(), b.id.clone()]);
             let order: Vec<&str> = this.notes.iter().map(|n| n.id.as_str()).collect();
             assert_eq!(order, [a.id.as_str(), b.id.as_str()]);
         });
         // 清理后的列表写回配置
         let saved = Config::load_from(&config.path);
-        assert_eq!(saved.pinned_notes, [a.id, b.id]);
+        assert_eq!(saved.pinned_top, [a.id, b.id]);
     }
 
     #[test]
@@ -2244,20 +3403,30 @@ mod tests {
             let (_, bounds) = this
                 .row_bounds
                 .iter()
-                .find(|(id, _)| id.as_deref() == Some(note_b.as_str()))
+                .find(|(id, _)| matches!(id, Some(RowTarget::Note(nid)) if nid == &note_b))
                 .expect("note b row bounds");
             bounds.center()
         });
         cx.simulate_mouse_move(point, None, Modifiers::none());
         cx.cx.run_until_parked();
-        cx.update(|_, cx| assert_eq!(view.read(cx).hovered_row.as_deref(), Some(note_b.as_str())));
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).hovered_row,
+                Some(RowTarget::Note(note_b.clone()))
+            )
+        });
         // 删除 B 后鼠标保持不动,A 上移进入鼠标下方
         cx.update(|window, cx| {
             view.update(cx, |this, cx| this.delete_note(&note_b, window, cx));
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.cx.run_until_parked();
-        cx.update(|_, cx| assert_eq!(view.read(cx).hovered_row.as_deref(), Some(note_a.as_str())));
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).hovered_row,
+                Some(RowTarget::Note(note_a.clone()))
+            )
+        });
     }
 
     #[test]
@@ -2432,5 +3601,383 @@ mod tests {
         set_cursor(&view, cx, 10);
         cx.dispatch_action(MoveLineUp);
         assert_eq!(editor_value(&view, cx), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn folder_archive_moves_note_to_top_level_and_clears_pin() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("folder_archive_top");
+        let (view, cx) = harness(cx, &dir);
+        let fid = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                this.folders[0].id.clone()
+            })
+        });
+        let nid = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_note_in_folder(&fid, window, cx);
+                this.current.clone().unwrap()
+            })
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.toggle_note_pin(&nid, cx);
+                assert_eq!(
+                    this.pinned_in_folder.get(&fid),
+                    Some(&vec![nid.clone()])
+                );
+                assert!(this.pinned_top.is_empty());
+            });
+        });
+        // 归档前写入未落盘内容,验证 flush_save 后再移动路径
+        set_editor(&view, cx, "dirty before archive");
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.dirty = true;
+                this.toggle_archive(&nid, cx);
+            });
+        });
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            let note = this.note(&nid).unwrap();
+            assert!(note.archived);
+            assert!(note.folder_id.is_none());
+            assert_eq!(note.path, dir.join(format!("{nid}.md")));
+            assert!(this.pinned_in_folder.is_empty());
+            assert!(this.pinned_top.is_empty());
+            assert!(this.store.body(note).contains("dirty before archive"));
+        });
+        // 取消归档后仍留在顶层且不恢复置顶
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| this.toggle_archive(&nid, cx));
+        });
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            let note = this.note(&nid).unwrap();
+            assert!(!note.archived);
+            assert!(note.folder_id.is_none());
+            assert!(this.pinned_top.is_empty());
+            assert!(this.pinned_in_folder.is_empty());
+        });
+    }
+
+    #[test]
+    fn folder_pin_and_inner_note_pin_are_independent() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("folder_pin_independent");
+        let (view, cx) = harness(cx, &dir);
+        let top_note = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        let fid = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                this.folders[0].id.clone()
+            })
+        });
+        let (n1, n2) = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_note_in_folder(&fid, window, cx);
+                let a = this.current.clone().unwrap();
+                this.create_note_in_folder(&fid, window, cx);
+                let b = this.current.clone().unwrap();
+                let store = &this.store;
+                store.rename(this.notes.iter_mut().find(|n| n.id == a).unwrap(), "Alpha");
+                store.rename(this.notes.iter_mut().find(|n| n.id == b).unwrap(), "Beta");
+                this.set_sort(SortMode::Title, cx);
+                (a, b)
+            })
+        });
+        // 置顶 n2 只影响文件夹内部顺序,不置顶文件夹
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.toggle_note_pin(&n2, cx);
+                let inner: Vec<&str> = this
+                    .sorted_folder_notes(&fid)
+                    .iter()
+                    .map(|n| n.id.as_str())
+                    .collect();
+                assert_eq!(inner, [n2.as_str(), n1.as_str()]);
+                assert!(!this.is_folder_pinned(&fid));
+                assert!(this.pinned_top.is_empty());
+            });
+        });
+        // 顶层混合置顶顺序:先钉 top_note,再钉 folder -> folder 在前
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.toggle_note_pin(&top_note, cx);
+                this.toggle_folder_pin(&fid, cx);
+                assert_eq!(
+                    this.sorted_top_items(),
+                    vec![
+                        RowTarget::Folder(fid.clone()),
+                        RowTarget::Note(top_note.clone()),
+                    ]
+                );
+                // 取消文件夹置顶后,内部笔记仍保持置顶
+                this.toggle_folder_pin(&fid, cx);
+                assert_eq!(
+                    this.pinned_in_folder.get(&fid),
+                    Some(&vec![n2.clone()])
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn moving_pinned_note_carries_pin_to_target() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("folder_move_pin");
+        let (view, cx) = harness(cx, &dir);
+        let top_note = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        let (f1, f2) = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                let a = this.folders[0].id.clone();
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                let b = this
+                    .folders
+                    .iter()
+                    .find(|f| f.id != a)
+                    .unwrap()
+                    .id
+                    .clone();
+                (a, b)
+            })
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.toggle_note_pin(&top_note, cx);
+                assert_eq!(this.pinned_top, [top_note.clone()]);
+                this.move_note_to_folder(&top_note, Some(&f1), cx);
+                assert!(this.pinned_top.is_empty());
+                assert_eq!(this.pinned_in_folder.get(&f1), Some(&vec![top_note.clone()]));
+                this.move_note_to_folder(&top_note, Some(&f2), cx);
+                assert!(!this.pinned_in_folder.contains_key(&f1));
+                assert_eq!(this.pinned_in_folder.get(&f2), Some(&vec![top_note.clone()]));
+                this.move_note_to_folder(&top_note, None, cx);
+                assert!(!this.pinned_in_folder.contains_key(&f2));
+                assert_eq!(this.pinned_top, [top_note.clone()]);
+            });
+        });
+    }
+
+    #[test]
+    fn delete_folder_dissolve_and_delete_all() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("folder_delete_modes");
+        let (view, cx) = harness(cx, &dir);
+        let fid = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                this.folders[0].id.clone()
+            })
+        });
+        let nid = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_note_in_folder(&fid, window, cx);
+                let id = this.current.clone().unwrap();
+                this.toggle_note_pin(&id, cx);
+                id
+            })
+        });
+        // 解散文件夹:笔记移到顶层且延续置顶,current 保持不变
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.delete_folder(&fid, false, window, cx);
+            });
+        });
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(this.folders.is_empty());
+            assert_eq!(this.current.as_deref(), Some(nid.as_str()));
+            assert!(this.note(&nid).unwrap().folder_id.is_none());
+            assert_eq!(this.pinned_top, [nid.clone()]);
+        });
+
+        // 删除全部:文件夹与内部笔记一并移入 .trash,并切换到其他笔记
+        let fid2 = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                this.folders[0].id.clone()
+            })
+        });
+        let nid2 = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_note_in_folder(&fid2, window, cx);
+                this.current.clone().unwrap()
+            })
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.delete_folder(&fid2, true, window, cx);
+            });
+        });
+        assert!(dir.join(".trash").join(format!("{nid2}.md")).exists());
+        assert!(dir.join(".trash").join(&fid2).exists());
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(this.folders.is_empty());
+            assert!(this.note(&nid2).is_none());
+            assert!(this.current.is_some());
+        });
+    }
+
+    #[test]
+    fn search_temporarily_expands_collapsed_folder_without_persisting() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("folder_search_expand");
+        let (view, cx) = harness(cx, &dir);
+        let fid = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                let id = this.folders[0].id.clone();
+                let store = &this.store;
+                store.rename_folder(this.folders.iter_mut().find(|f| f.id == id).unwrap(), "Secret");
+                id
+            })
+        });
+        let nid = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_note_in_folder(&fid, window, cx);
+                let id = this.current.clone().unwrap();
+                let store = &this.store;
+                store.rename(this.notes.iter_mut().find(|n| n.id == id).unwrap(), "HiddenNote");
+                this.toggle_folder_collapsed(&fid, cx);
+                id
+            })
+        });
+        cx.update(|_, cx| assert!(view.read(cx).collapsed_folders.contains(&fid)));
+        type_search(&view, cx, "Hidden");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(this.note_matches(&nid));
+            // 持久化的 collapsed_folders 不被搜索改写
+            assert!(this.collapsed_folders.contains(&fid));
+        });
+        let saved = Config::load_from(&dir.join("config.toml"));
+        assert!(saved.collapsed_folders.contains(&fid));
+    }
+
+    #[test]
+    fn keyboard_rename_and_delete_target_selected_folder() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("folder_keyboard_target");
+        let (view, cx) = harness(cx, &dir);
+        let note_id = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        let fid = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                let id = this.folders[0].id.clone();
+                this.selected_row = Some(RowTarget::Folder(id.clone()));
+                this.list_focus.focus(window, cx);
+                id
+            })
+        });
+        // 选中文件夹时按 Enter 改名的是文件夹,不改动背后的 current 笔记
+        cx.dispatch_action(RenameNote);
+        cx.cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert_eq!(
+                view.read(cx).renaming,
+                Some(RowTarget::Folder(fid.clone()))
+            );
+            window.draw(cx).clear(cx);
+        });
+        cx.cx.run_until_parked();
+        cx.simulate_input("RenamedFolder");
+        cx.simulate_keystrokes("enter");
+        cx.cx.run_until_parked();
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert_eq!(this.folder(&fid).unwrap().title, "RenamedFolder");
+            assert_eq!(this.note(&note_id).unwrap().title, "Untitled");
+        });
+        // 文件夹为空时按 Cmd+Backspace 直接删除文件夹,current 笔记不受影响
+        cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.selected_row = Some(RowTarget::Folder(fid.clone()));
+                this.list_focus.focus(window, cx);
+            });
+        });
+        cx.dispatch_action(DeleteNote);
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            let this = view.read(cx);
+            assert!(this.folders.is_empty());
+            assert!(this.note(&note_id).is_some());
+        });
+        // 非空文件夹按 Cmd+Backspace 弹出确认框
+        let fid2 = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                let id = this.folders[0].id.clone();
+                this.create_note_in_folder(&id, window, cx);
+                this.selected_row = Some(RowTarget::Folder(id.clone()));
+                this.list_focus.focus(window, cx);
+                id
+            })
+        });
+        cx.dispatch_action(DeleteNote);
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(view.read(cx).folder(&fid2).is_some());
+            window.close_all_dialogs(cx);
+        });
+    }
+
+    #[test]
+    fn editing_note_updates_folder_modified_sort_order() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("folder_modified_sort");
+        let (view, cx) = harness(cx, &dir);
+        let top_note = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        let fid = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.create_folder(window, cx);
+                this.cancel_rename(window, cx);
+                let id = this.folders[0].id.clone();
+                this.create_note_in_folder(&id, window, cx);
+                // 把顶层笔记时间设到更晚,确认它先排在前面
+                let later = chrono::Local::now() + chrono::Duration::seconds(10);
+                this.notes
+                    .iter_mut()
+                    .find(|n| n.id == top_note)
+                    .unwrap()
+                    .modified = later;
+                this.sort_all();
+                id
+            })
+        });
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert_eq!(this.sorted_top_items()[0], RowTarget::Note(top_note.clone()));
+        });
+        // 保存文件夹内笔记时,将其 modified 推进到比顶层笔记更晚
+        let inner_id = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        cx.update(|_, cx| {
+            view.update(cx, |this, _| {
+                let newer = chrono::Local::now() + chrono::Duration::seconds(20);
+                this.notes
+                    .iter_mut()
+                    .find(|n| n.id == inner_id)
+                    .unwrap()
+                    .modified = newer;
+                this.sort_all();
+            });
+        });
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert_eq!(this.sorted_top_items()[0], RowTarget::Folder(fid));
+        });
     }
 }
