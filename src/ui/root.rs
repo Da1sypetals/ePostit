@@ -837,6 +837,10 @@ impl RootView {
         let Some(target) = target else {
             return;
         };
+        // 文件夹只通过右键菜单改名
+        if matches!(target, RowTarget::Folder(_)) {
+            return;
+        }
         self.begin_rename_target(target, window, cx);
     }
 
@@ -1216,13 +1220,15 @@ impl RootView {
         cx.notify();
     }
 
-    /// 删除等布局变化让条目移到静止的鼠标下方时 on_hover 不会再派发,
-    /// 每帧按 prepaint 拿到的子元素位置重算鼠标下的条目
+    /// 删除、归档等布局变化让条目移到静止的鼠标下方时 on_hover 不会再派发,
+    /// 每帧按 prepaint 拿到的子元素位置重算鼠标下的条目;
+    /// prepaint 期间 draw_phase 非 None,直接 cx.notify() 不会调度下一帧,
+    /// 因此通过 window.defer 推迟到本帧结束后通知重绘
     fn reconcile_hovered_row(
         &mut self,
         row_ids: &[Option<RowTarget>],
         bounds: &[Bounds<Pixels>],
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mouse = window.mouse_position();
@@ -1238,7 +1244,10 @@ impl RootView {
             .and_then(|(id, _)| id.clone());
         if self.hovered_row != hovered {
             self.hovered_row = hovered;
-            cx.notify();
+            let view = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                view.update(cx, |_, cx| cx.notify()).ok();
+            });
         }
     }
 
@@ -1370,7 +1379,7 @@ impl RootView {
     }
 
     /// 条目上的置顶按钮:置顶时取强调色,提示文字切换为 Unpin
-    fn note_pin_button(&self, ix: usize, note: &Note, cx: &Context<Self>) -> Stateful<Div> {
+    fn note_pin_button(&self, note: &Note, cx: &Context<Self>) -> Stateful<Div> {
         let t = cx.theme();
         let pinned = self.is_note_pinned(note);
         let icon = Icon::default()
@@ -1382,8 +1391,9 @@ impl RootView {
                 t.foreground
             });
         let note_id = note.id.clone();
+        let btn_id = SharedString::from(format!("pin-{}", note.id));
         self.row_button_with(
-            ("pin", ix),
+            btn_id,
             icon,
             if pinned { "Unpin" } else { "Pin" },
             move |this, _, cx| this.toggle_note_pin(&note_id, cx),
@@ -1391,7 +1401,7 @@ impl RootView {
         )
     }
 
-    fn folder_pin_button(&self, ix: usize, folder_id: &str, cx: &Context<Self>) -> Stateful<Div> {
+    fn folder_pin_button(&self, folder_id: &str, cx: &Context<Self>) -> Stateful<Div> {
         let t = cx.theme();
         let pinned = self.is_folder_pinned(folder_id);
         let icon = Icon::default()
@@ -1403,8 +1413,9 @@ impl RootView {
                 t.foreground
             });
         let fid = folder_id.to_string();
+        let btn_id = SharedString::from(format!("folder-pin-{folder_id}"));
         self.row_button_with(
-            ("folder-pin", ix),
+            btn_id,
             icon,
             if pinned { "Unpin" } else { "Pin" },
             move |this, _, cx| this.toggle_folder_pin(&fid, cx),
@@ -1460,7 +1471,6 @@ impl RootView {
 
     fn render_folder_row(
         &self,
-        ix: usize,
         folder: &Folder,
         expanded: bool,
         contains_current: bool,
@@ -1468,6 +1478,10 @@ impl RootView {
     ) -> impl IntoElement + 'static {
         let t = cx.theme();
         let id = folder.id.clone();
+        let row_id = SharedString::from(format!("folder-{id}"));
+        let chevron_elem_id = SharedString::from(format!("folder-chevron-{id}"));
+        let new_note_elem_id = SharedString::from(format!("folder-new-note-{id}"));
+        let delete_elem_id = SharedString::from(format!("folder-delete-{id}"));
         let pinned = self.is_folder_pinned(&id);
         let hovered = matches!(&self.hovered_row, Some(RowTarget::Folder(h)) if h == &id);
         let selected = matches!(&self.selected_row, Some(RowTarget::Folder(s)) if s == &id);
@@ -1487,7 +1501,7 @@ impl RootView {
         let menu_id = id.clone();
 
         let row = h_flex()
-            .id(("folder", ix))
+            .id(row_id)
             .relative()
             .px_3()
             .w_full()
@@ -1513,16 +1527,10 @@ impl RootView {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                cx.listener(move |this, _, window, cx| {
                     this.selected_row = Some(RowTarget::Folder(click_id.clone()));
-                    if event.click_count == 2 {
-                        // 复原双击第一下触发的折叠切换,再进入改名
-                        this.toggle_folder_collapsed(&click_id, cx);
-                        this.begin_rename_target(RowTarget::Folder(click_id.clone()), window, cx);
-                    } else if event.click_count == 1 {
-                        this.toggle_folder_collapsed(&click_id, cx);
-                        this.list_focus.focus(window, cx);
-                    }
+                    this.toggle_folder_collapsed(&click_id, cx);
+                    this.list_focus.focus(window, cx);
                 }),
             )
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
@@ -1535,7 +1543,7 @@ impl RootView {
             }))
             .child(
                 div()
-                    .id(("folder-chevron", ix))
+                    .id(chevron_elem_id)
                     .flex_shrink_0()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1599,7 +1607,7 @@ impl RootView {
                                 .gap_0p5()
                                 .items_center()
                                 .child(self.row_button(
-                                    ("folder-new-note", ix),
+                                    new_note_elem_id,
                                     PLUS_SVG,
                                     "New note in folder",
                                     move |this, window, cx| {
@@ -1607,9 +1615,9 @@ impl RootView {
                                     },
                                     cx,
                                 ))
-                                .child(self.folder_pin_button(ix, &id, cx))
+                                .child(self.folder_pin_button(&id, cx))
                                 .child(self.row_button(
-                                    ("folder-delete", ix),
+                                    delete_elem_id,
                                     DELETE_SVG,
                                     "Delete folder",
                                     move |this, window, cx| {
@@ -1673,12 +1681,14 @@ impl RootView {
 
     fn render_note_row(
         &self,
-        ix: usize,
         note: &Note,
         cx: &Context<Self>,
     ) -> impl IntoElement + 'static {
         let t = cx.theme();
         let id = note.id.clone();
+        let row_id = SharedString::from(format!("note-{id}"));
+        let archive_elem_id = SharedString::from(format!("archive-{id}"));
+        let delete_elem_id = SharedString::from(format!("delete-{id}"));
         let archived = note.archived;
         let in_folder = note.folder_id.is_some();
         let pinned = self.is_note_pinned(note);
@@ -1706,7 +1716,7 @@ impl RootView {
             .collect();
 
         let row = h_flex()
-            .id(("note", ix))
+            .id(row_id)
             .relative()
             .px_4()
             .w_full()
@@ -1799,7 +1809,7 @@ impl RootView {
                                 .gap_1()
                                 .items_center()
                                 .child(self.row_button(
-                                    ("archive", ix),
+                                    archive_elem_id,
                                     if archived { UNARCHIVE_SVG } else { ARCHIVE_SVG },
                                     if archived { "Unarchive" } else { "Archive" },
                                     move |this, _, cx| this.toggle_archive(&archive_id, cx),
@@ -1807,7 +1817,7 @@ impl RootView {
                                 ))
                                 .child(if archived {
                                     self.row_button(
-                                        ("delete", ix),
+                                        delete_elem_id,
                                         DELETE_SVG,
                                         "Delete",
                                         move |this, window, cx| {
@@ -1816,7 +1826,7 @@ impl RootView {
                                         cx,
                                     )
                                 } else {
-                                    self.note_pin_button(ix, note, cx)
+                                    self.note_pin_button(note, cx)
                                 }),
                         )
                     })
@@ -1999,8 +2009,6 @@ impl Render for RootView {
         let mut rows: Vec<AnyElement> = Vec::with_capacity(self.notes.len() + self.folders.len() + 2);
         let mut row_ids: Vec<Option<RowTarget>> =
             Vec::with_capacity(self.notes.len() + self.folders.len() + 2);
-        let mut note_ix = 0usize;
-        let mut folder_ix = 0usize;
         let top_items = self.sorted_top_items();
         for item in top_items {
             match item {
@@ -2010,8 +2018,7 @@ impl Render for RootView {
                     }
                     let note = self.note(&id).expect("top note");
                     row_ids.push(Some(RowTarget::Note(id.clone())));
-                    rows.push(self.render_note_row(note_ix, note, &*cx).into_any_element());
-                    note_ix += 1;
+                    rows.push(self.render_note_row(note, &*cx).into_any_element());
                 }
                 RowTarget::Folder(fid) => {
                     let folder = self.folder(&fid).expect("folder");
@@ -2041,10 +2048,9 @@ impl Render for RootView {
                     });
                     row_ids.push(Some(RowTarget::Folder(fid.clone())));
                     rows.push(
-                        self.render_folder_row(folder_ix, folder, expanded, contains_current, &*cx)
+                        self.render_folder_row(folder, expanded, contains_current, &*cx)
                             .into_any_element(),
                     );
-                    folder_ix += 1;
                     if expanded {
                         if visible_children.is_empty() {
                             let drop_empty_fid = fid.clone();
@@ -2126,13 +2132,12 @@ impl Render for RootView {
                                         )
                                         .child(
                                             div().flex_1().min_w_0().child(
-                                                self.render_note_row(note_ix, note, &*cx)
+                                                self.render_note_row(note, &*cx)
                                                     .into_any_element(),
                                             ),
                                         )
                                         .into_any_element(),
                                 );
-                                note_ix += 1;
                             }
                         }
                     }
@@ -2187,11 +2192,10 @@ impl Render for RootView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(self.render_note_row(note_ix, note, &*cx).into_any_element()),
+                                    .child(self.render_note_row(note, &*cx).into_any_element()),
                             )
                             .into_any_element(),
                     );
-                    note_ix += 1;
                 }
             }
         }
@@ -3430,6 +3434,70 @@ mod tests {
     }
 
     #[test]
+    fn hover_follows_row_after_archive_click() {
+        let cx = &mut TestAppContext::single();
+        let dir = notes_dir("hover_after_archive_click");
+        let (view, cx) = harness(cx, &dir);
+        let note_a = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        cx.dispatch_action(NewNote);
+        let note_b = cx.update(|_, cx| view.read(cx).current.clone().unwrap());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let (b_center, b_bounds) = cx.update(|_, cx| {
+            let this = view.read(cx);
+            let (_, bounds) = this
+                .row_bounds
+                .iter()
+                .find(|(id, _)| matches!(id, Some(RowTarget::Note(nid)) if nid == &note_b))
+                .expect("note b bounds");
+            (bounds.center(), *bounds)
+        });
+        cx.simulate_mouse_move(b_center, None, Modifiers::none());
+        cx.cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).hovered_row,
+                Some(RowTarget::Note(note_b.clone()))
+            );
+        });
+
+        // 模拟点击 B 的归档按钮位置(靠近右侧)
+        let archive_pt = gpui_kit::point(
+            b_bounds.right() - gpui_kit::px(50.),
+            b_bounds.center().y,
+        );
+        cx.simulate_mouse_move(archive_pt, None, Modifiers::none());
+        cx.cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // 订阅通知发生在点击之前:
+        // 第 1 次通知来自 toggle_archive;
+        // 第 2 次通知必须由归档后的 prepaint -> reconcile_hovered_row 推迟触发,确保下一帧画出按钮
+        let notified = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let notified_c = notified.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| {
+                notified_c.set(notified_c.get() + 1);
+            })
+        });
+        cx.simulate_mouse_down(archive_pt, gpui_kit::MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let this = view.read(cx);
+            assert!(this.note(&note_b).unwrap().archived);
+            assert_eq!(this.hovered_row, Some(RowTarget::Note(note_a.clone())));
+            assert!(
+                notified.get() >= 2,
+                "expected toggle_archive and reconcile_hovered_row to both notify, got {}",
+                notified.get()
+            );
+        });
+    }
+
+    #[test]
     fn delete_line() {
         let cx = &mut TestAppContext::single();
         let dir = notes_dir("delete_line");
@@ -3882,17 +3950,26 @@ mod tests {
                 id
             })
         });
-        // 选中文件夹时按 Enter 改名的是文件夹,不改动背后的 current 笔记
+        // 文件夹只通过右键菜单改名,Enter 不进入文件夹改名,也不改动背后的 current 笔记
         cx.dispatch_action(RenameNote);
         cx.cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(view.read(cx).renaming.is_none());
+        });
+        // 通过右键菜单入口触发文件夹改名
         cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.begin_rename_target(RowTarget::Folder(fid.clone()), window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.cx.run_until_parked();
+        cx.update(|_, cx| {
             assert_eq!(
                 view.read(cx).renaming,
                 Some(RowTarget::Folder(fid.clone()))
             );
-            window.draw(cx).clear(cx);
         });
-        cx.cx.run_until_parked();
         cx.simulate_input("RenamedFolder");
         cx.simulate_keystrokes("enter");
         cx.cx.run_until_parked();
@@ -3900,6 +3977,23 @@ mod tests {
             let this = view.read(cx);
             assert_eq!(this.folder(&fid).unwrap().title, "RenamedFolder");
             assert_eq!(this.note(&note_id).unwrap().title, "Untitled");
+        });
+        // 双击文件夹行不进入改名
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let folder_center = cx.update(|_, cx| {
+            view.read(cx)
+                .row_bounds
+                .iter()
+                .find(|(id, _)| matches!(id, Some(RowTarget::Folder(f)) if f == &fid))
+                .expect("folder bounds")
+                .1
+                .center()
+        });
+        cx.simulate_click(folder_center, Modifiers::none());
+        cx.simulate_click(folder_center, Modifiers::none());
+        cx.cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(view.read(cx).renaming.is_none());
         });
         // 文件夹为空时按 Cmd+Backspace 直接删除文件夹,current 笔记不受影响
         cx.update(|window, cx| {
