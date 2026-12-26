@@ -1718,7 +1718,8 @@ impl RootView {
         let row = h_flex()
             .id(row_id)
             .relative()
-            .px_4()
+            .pl_4()
+            .pr_3()
             .w_full()
             .h(px(54.))
             .flex_shrink_0()
@@ -1806,7 +1807,7 @@ impl RootView {
                         this.child(
                             h_flex()
                                 .flex_shrink_0()
-                                .gap_1()
+                                .gap_0p5()
                                 .items_center()
                                 .child(self.row_button(
                                     archive_elem_id,
