@@ -1822,25 +1822,39 @@ impl RootView {
                                 .flex_shrink_0()
                                 .gap_0p5()
                                 .items_center()
-                                .child(self.row_button(
-                                    archive_elem_id,
-                                    if archived { UNARCHIVE_SVG } else { ARCHIVE_SVG },
-                                    if archived { "Unarchive" } else { "Archive" },
-                                    move |this, _, cx| this.toggle_archive(&archive_id, cx),
-                                    cx,
-                                ))
-                                .child(if archived {
-                                    self.row_button(
-                                        delete_elem_id,
-                                        DELETE_SVG,
-                                        "Delete",
-                                        move |this, window, cx| {
-                                            this.request_delete(&delete_id, window, cx)
-                                        },
-                                        cx,
-                                    )
-                                } else {
-                                    self.note_pin_button(note, cx)
+                                .map(|flex| {
+                                    if archived {
+                                        flex.child(self.row_button(
+                                            archive_elem_id,
+                                            UNARCHIVE_SVG,
+                                            "Unarchive",
+                                            move |this, _, cx| {
+                                                this.toggle_archive(&archive_id, cx)
+                                            },
+                                            cx,
+                                        ))
+                                        .child(self.row_button(
+                                            delete_elem_id,
+                                            DELETE_SVG,
+                                            "Delete",
+                                            move |this, window, cx| {
+                                                this.request_delete(&delete_id, window, cx)
+                                            },
+                                            cx,
+                                        ))
+                                    } else {
+                                        flex.child(self.note_pin_button(note, cx)).child(
+                                            self.row_button(
+                                                archive_elem_id,
+                                                ARCHIVE_SVG,
+                                                "Archive",
+                                                move |this, _, cx| {
+                                                    this.toggle_archive(&archive_id, cx)
+                                                },
+                                                cx,
+                                            ),
+                                        )
+                                    }
                                 }),
                         )
                     })
@@ -3477,9 +3491,9 @@ mod tests {
             );
         });
 
-        // 模拟点击 B 的归档按钮位置(靠近右侧)
+        // 模拟点击 B 最右侧的归档按钮位置
         let archive_pt = gpui_kit::point(
-            b_bounds.right() - gpui_kit::px(50.),
+            b_bounds.right() - gpui_kit::px(23.),
             b_bounds.center().y,
         );
         cx.simulate_mouse_move(archive_pt, None, Modifiers::none());
